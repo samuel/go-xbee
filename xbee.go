@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -54,6 +55,7 @@ var (
 	ErrInvalidParameter = errors.New("xbee: invalid parameter")
 	ErrResponse         = errors.New("xbee: generic error response")
 	ErrTXFailure        = errors.New("xbee: TX failure")
+	ErrClosed           = errors.New("xbee: closed")
 )
 
 type ErrInvalidCommand string
@@ -429,12 +431,17 @@ type UnknownFrame []byte
 
 type XBee struct {
 	Commander
-	port    io.ReadWriter
-	wbuf    []byte
-	frameID byte
-	eventCh chan Event
-	mu      sync.Mutex
-	idMap   map[byte]chan Event
+	port          io.ReadWriteCloser
+	writeMu       sync.Mutex
+	eventCh       chan Event
+	done          chan struct{}
+	readerDone    chan struct{}
+	doneOnce      sync.Once
+	portCloseOnce sync.Once
+	closeErr      error
+	mu            sync.Mutex
+	frameID       byte
+	idMap         map[byte]chan Event
 }
 
 type Event any
@@ -482,29 +489,38 @@ func (o TransmitOption) String() string {
 	return strings.Join(opts, "|")
 }
 
-func Open(device io.ReadWriter) (*XBee, error) {
+// Open starts reading frames from device. The XBee instance owns device and
+// closes it when Close is called.
+func Open(device io.ReadWriteCloser) (*XBee, error) {
 	xb := &XBee{
-		port:    device,
-		wbuf:    make([]byte, 65535+4),
-		eventCh: make(chan Event, 8),
-		idMap:   make(map[byte]chan Event),
+		port:       device,
+		eventCh:    make(chan Event, 8),
+		done:       make(chan struct{}),
+		readerDone: make(chan struct{}),
+		idMap:      make(map[byte]chan Event),
 	}
-	xb.wbuf[0] = frameDelimiter
 	go func() {
 		err := xb.readLoop()
 		if err != nil {
 			log.Printf("Error during read loop: %s", err)
 		}
 	}()
-	xb.Commander.d = xb
+	xb.d = xb
 	return xb, nil
 }
 
-func (xb *XBee) Close() {
-	close(xb.eventCh)
+func (xb *XBee) Close() error {
+	xb.doneOnce.Do(func() {
+		close(xb.done)
+	})
+	xb.portCloseOnce.Do(func() {
+		xb.closeErr = xb.port.Close()
+	})
+	<-xb.readerDone
+	return xb.closeErr
 }
 
-func (xb *XBee) EventChan() chan Event {
+func (xb *XBee) EventChan() <-chan Event {
 	return xb.eventCh
 }
 
@@ -512,20 +528,20 @@ func (xb *XBee) atCommand(cmd ATCommand, val []byte) ([]byte, error) {
 	if len(val) > 65536-8 {
 		return nil, fmt.Errorf("xbee: value too long for at command write (%d bytes)", len(val))
 	}
-	frameID := xb.nextFrameID()
-	xb.wbuf[3] = frameLocalATCommandRequest
-	xb.wbuf[4] = frameID
-	xb.wbuf[5] = cmd[0]
-	xb.wbuf[6] = cmd[1]
-	if len(val) != 0 {
-		copy(xb.wbuf[7:], val)
-	}
-	ch := xb.registerListener(frameID)
-	defer xb.unregisterListener(frameID)
-	if err := xb.writeFrame(4 + len(val)); err != nil {
+	frameID, ch, err := xb.registerListener()
+	if err != nil {
 		return nil, err
 	}
-	ev := <-ch
+	defer xb.unregisterListener(frameID)
+	frame := []byte{frameLocalATCommandRequest, frameID, cmd[0], cmd[1]}
+	frame = append(frame, val...)
+	if err := xb.writeFrame(frame); err != nil {
+		return nil, err
+	}
+	ev, err := xb.waitForEvent(ch)
+	if err != nil {
+		return nil, err
+	}
 	res, ok := ev.(*ATCommandResponse)
 	if !ok {
 		return nil, fmt.Errorf("xbee: wrong frame, expected AT response got %T", ev)
@@ -540,31 +556,25 @@ func (xb *XBee) remoteATCommand(remoteAddr uint64, remoteAddr16 uint16, opts Tra
 	if len(val) > 65536-20 {
 		return nil, fmt.Errorf("xbee: value too long for at command write (%d bytes)", len(val))
 	}
-	frameID := xb.nextFrameID()
-	xb.wbuf[3] = frameRemoteATCommandRequest
-	xb.wbuf[4] = frameID
-	xb.wbuf[5] = byte(remoteAddr >> 56)
-	xb.wbuf[6] = byte(remoteAddr >> 48)
-	xb.wbuf[7] = byte(remoteAddr >> 40)
-	xb.wbuf[8] = byte(remoteAddr >> 32)
-	xb.wbuf[9] = byte(remoteAddr >> 24)
-	xb.wbuf[10] = byte(remoteAddr >> 16)
-	xb.wbuf[11] = byte(remoteAddr >> 8)
-	xb.wbuf[12] = byte(remoteAddr)
-	xb.wbuf[13] = byte(remoteAddr16 >> 8)
-	xb.wbuf[14] = byte(remoteAddr16 & 0xff)
-	xb.wbuf[15] = byte(opts)
-	xb.wbuf[16] = cmd[0]
-	xb.wbuf[17] = cmd[1]
-	if len(val) != 0 {
-		copy(xb.wbuf[18:], val)
-	}
-	ch := xb.registerListener(frameID)
-	defer xb.unregisterListener(frameID)
-	if err := xb.writeFrame(15 + len(val)); err != nil {
+	frameID, ch, err := xb.registerListener()
+	if err != nil {
 		return nil, err
 	}
-	ev := <-ch
+	defer xb.unregisterListener(frameID)
+	frame := []byte{
+		frameRemoteATCommandRequest, frameID,
+		byte(remoteAddr >> 56), byte(remoteAddr >> 48), byte(remoteAddr >> 40), byte(remoteAddr >> 32),
+		byte(remoteAddr >> 24), byte(remoteAddr >> 16), byte(remoteAddr >> 8), byte(remoteAddr),
+		byte(remoteAddr16 >> 8), byte(remoteAddr16), byte(opts), cmd[0], cmd[1],
+	}
+	frame = append(frame, val...)
+	if err := xb.writeFrame(frame); err != nil {
+		return nil, err
+	}
+	ev, err := xb.waitForEvent(ch)
+	if err != nil {
+		return nil, err
+	}
 	res, ok := ev.(*RemoteATCommandResponse)
 	if !ok {
 		return nil, fmt.Errorf("xbee: wrong frame, expected AT response got %T", ev)
@@ -624,6 +634,9 @@ func (xb *XBee) DeviceTypeIdentifier() (uint32, error) {
 	if err != nil {
 		return 0, err
 	}
+	if err := requireResponseLength("DeviceTypeIdentifier", b, 4); err != nil {
+		return 0, err
+	}
 	var did uint32
 	for _, b := range b {
 		did <<= 8
@@ -648,12 +661,18 @@ func (xb *XBee) AssociationIndication() (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if err := requireResponseLength("AssociationIndication", b, 1); err != nil {
+		return 0, err
+	}
 	return int(decodeUint(b)), nil
 }
 
 func (xb *XBee) InterfaceDataRate() (int, error) {
 	b, err := xb.atCommand(atInterfaceDataRate, nil)
 	if err != nil {
+		return 0, err
+	}
+	if err := requireResponseLength("InterfaceDataRate", b, 1, 4); err != nil {
 		return 0, err
 	}
 	rate := decodeUint(b)
@@ -691,7 +710,13 @@ func (xb *XBee) SetInterfaceDataRate(baud int) error {
 // to send only one broadcast, to 0xFF to disable broadcasts, or to other
 // values for periodic broadcasts in 10 second units.
 func (xb *XBee) AggregateRoutingNotification() (byte, error) {
-	b, err := xb.atCommand(atInterfaceDataRate, nil)
+	b, err := xb.atCommand(atAggregateRoutingNotification, nil)
+	if err != nil {
+		return 0, err
+	}
+	if err := requireResponseLength("AggregateRoutingNotification", b, 1); err != nil {
+		return 0, err
+	}
 	return byte(decodeUint(b)), err
 }
 
@@ -702,13 +727,16 @@ func (xb *XBee) AggregateRoutingNotification() (byte, error) {
 // values for periodic broadcasts in 10 second units.
 func (xb *XBee) SetAggregateRoutingNotification(units byte) error {
 	buf := []byte{units}
-	_, err := xb.atCommand(atInterfaceDataRate, buf)
+	_, err := xb.atCommand(atAggregateRoutingNotification, buf)
 	return err
 }
 
 func (xb *XBee) ExtendedPANID() (uint64, error) {
 	b, err := xb.atCommand(atExtendedPANID, nil)
 	if err != nil {
+		return 0, err
+	}
+	if err := requireResponseLength("ExtendedPANID", b, 8); err != nil {
 		return 0, err
 	}
 	return uint64(decodeUint(b)), nil
@@ -734,12 +762,18 @@ func (xb *XBee) OperatingExtendedPANID() (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
+	if err := requireResponseLength("OperatingExtendedPANID", b, 8); err != nil {
+		return 0, err
+	}
 	return uint64(decodeUint(b)), nil
 }
 
 func (xb *XBee) MaximumRFPayloadBytes() (int, error) {
 	b, err := xb.atCommand(atMaximumRFPayloadBytes, nil)
 	if err != nil {
+		return 0, err
+	}
+	if err := requireResponseLength("MaximumRFPayloadBytes", b, 2); err != nil {
 		return 0, err
 	}
 	return int(decodeUint(b)), nil
@@ -750,7 +784,10 @@ func (xb *XBee) EncryptionEnabled() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return len(b) != 0 && b[0] != 0, nil
+	if err := requireResponseLength("EncryptionEnabled", b, 1); err != nil {
+		return false, err
+	}
+	return b[0] != 0, nil
 }
 
 func (xb *XBee) SetEncryptionEnabled(enabled bool) error {
@@ -765,6 +802,9 @@ func (xb *XBee) SetEncryptionEnabled(enabled bool) error {
 func (xb *XBee) EncryptionOptions() (SecurityOption, error) {
 	b, err := xb.atCommand(atEncryptionOptions, nil)
 	if err != nil {
+		return 0, err
+	}
+	if err := requireResponseLength("EncryptionOptions", b, 1); err != nil {
 		return 0, err
 	}
 	return SecurityOption(decodeUint(b)), nil
@@ -799,12 +839,18 @@ func (xb *XBee) NodeDiscoveryTimeout() (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
+	if err := requireResponseLength("NodeDiscoveryTimeout", b, 1); err != nil {
+		return 0, err
+	}
 	return time.Duration(time.Duration(decodeUint(b)) * 100 * time.Millisecond), nil
 }
 
 func (xb *XBee) NodeDiscoveryOptions() (NodeDiscoveryOption, error) {
 	b, err := xb.atCommand(atNodeDiscoveryOptions, nil)
 	if err != nil {
+		return 0, err
+	}
+	if err := requireResponseLength("NodeDiscoveryOptions", b, 1); err != nil {
 		return 0, err
 	}
 	return NodeDiscoveryOption(int(decodeUint(b))), nil
@@ -817,7 +863,13 @@ func (xb *XBee) SetNodeDiscoveryOptions(o NodeDiscoveryOption) error {
 
 func (xb *XBee) APIEnabled() (escaped bool, err error) {
 	b, err := xb.atCommand(atAPIEnable, nil)
-	return b[0] == 2, err
+	if err != nil {
+		return false, err
+	}
+	if err := requireResponseLength("APIEnabled", b, 1); err != nil {
+		return false, err
+	}
+	return b[0] == 2, nil
 }
 
 func (xb *XBee) Write() error {
@@ -826,14 +878,12 @@ func (xb *XBee) Write() error {
 }
 
 func (xb *XBee) NodeDiscover(wait time.Duration) ([]*Node, error) {
-	frameID := xb.nextFrameID()
-	xb.wbuf[3] = frameLocalATCommandRequest
-	xb.wbuf[4] = frameID
-	xb.wbuf[5] = atNodeDiscover[0]
-	xb.wbuf[6] = atNodeDiscover[1]
-	ch := xb.registerListener(frameID)
+	frameID, ch, err := xb.registerListener()
+	if err != nil {
+		return nil, err
+	}
 	defer xb.unregisterListener(frameID)
-	if err := xb.writeFrame(4); err != nil {
+	if err := xb.writeFrame([]byte{frameLocalATCommandRequest, frameID, atNodeDiscover[0], atNodeDiscover[1]}); err != nil {
 		return nil, err
 	}
 	waitCh := time.After(wait)
@@ -843,6 +893,8 @@ func (xb *XBee) NodeDiscover(wait time.Duration) ([]*Node, error) {
 		select {
 		case <-waitCh:
 			return nodes, nil
+		case <-xb.done:
+			return nodes, ErrClosed
 		case ev = <-ch:
 		}
 		res, ok := ev.(*ATCommandResponse)
@@ -851,6 +903,9 @@ func (xb *XBee) NodeDiscover(wait time.Duration) ([]*Node, error) {
 		}
 		if err := validateATResponse(atNodeDiscover, res); err != nil {
 			return nodes, err
+		}
+		if len(res.Data) == 0 {
+			return nodes, nil
 		}
 		if len(res.Data) < 18 {
 			return nodes, fmt.Errorf("xbee.NodeDiscover: device frame should be at least 18 bytes, got %d", len(res.Data))
@@ -873,6 +928,9 @@ func (xb *XBee) NodeDiscover(wait time.Duration) ([]*Node, error) {
 		}
 		n.NodeID = string(res.Data[:ix])
 		res.Data = res.Data[ix+1:]
+		if len(res.Data) < 8 {
+			return nodes, fmt.Errorf("xbee.NodeDiscover: device frame has %d trailing bytes, expected at least 8", len(res.Data))
+		}
 		n.ParentNetworkAddress = (uint16(res.Data[0]) << 8) | uint16(res.Data[1])
 		n.DeviceType = DeviceType(res.Data[2])
 		n.Status = res.Data[3]
@@ -883,14 +941,12 @@ func (xb *XBee) NodeDiscover(wait time.Duration) ([]*Node, error) {
 }
 
 func (xb *XBee) ActiveScan(wait time.Duration) ([]*ActiveScanDevice, error) {
-	frameID := xb.nextFrameID()
-	xb.wbuf[3] = frameLocalATCommandRequest
-	xb.wbuf[4] = frameID
-	xb.wbuf[5] = atActiveScan[0]
-	xb.wbuf[6] = atActiveScan[1]
-	ch := xb.registerListener(frameID)
+	frameID, ch, err := xb.registerListener()
+	if err != nil {
+		return nil, err
+	}
 	defer xb.unregisterListener(frameID)
-	if err := xb.writeFrame(4); err != nil {
+	if err := xb.writeFrame([]byte{frameLocalATCommandRequest, frameID, atActiveScan[0], atActiveScan[1]}); err != nil {
 		return nil, err
 	}
 	waitCh := time.After(wait)
@@ -900,6 +956,8 @@ func (xb *XBee) ActiveScan(wait time.Duration) ([]*ActiveScanDevice, error) {
 		select {
 		case <-waitCh:
 			return devices, nil
+		case <-xb.done:
+			return devices, ErrClosed
 		case ev = <-ch:
 		}
 		res, ok := ev.(*ATCommandResponse)
@@ -961,62 +1019,47 @@ func validateRemoteATResponse(cmd ATCommand, res *RemoteATCommandResponse) error
 	return nil
 }
 
+func requireResponseLength(name string, data []byte, lengths ...int) error {
+	if slices.Contains(lengths, len(data)) {
+		return nil
+	}
+	return fmt.Errorf("xbee.%s: unexpected response length %d", name, len(data))
+}
+
 func (xb *XBee) Transmit(dest uint64, net uint16, broadcastRadius byte, options TransmitOption, data []byte) error {
 	if len(data) > 65536-20 {
 		return fmt.Errorf("xbee: data too long for transmit (%d bytes)", len(data))
 	}
 	frameID := xb.nextFrameID()
-	xb.wbuf[3] = frameZigBeeTransmitRequest
-	xb.wbuf[4] = frameID
-	xb.wbuf[5] = byte(dest >> 56)
-	xb.wbuf[6] = byte(dest >> 48)
-	xb.wbuf[7] = byte(dest >> 40)
-	xb.wbuf[8] = byte(dest >> 32)
-	xb.wbuf[9] = byte(dest >> 24)
-	xb.wbuf[10] = byte(dest >> 16)
-	xb.wbuf[11] = byte(dest >> 8)
-	xb.wbuf[12] = byte(dest & 0xff)
-	xb.wbuf[13] = byte(net >> 8)
-	xb.wbuf[14] = byte(net & 0xff)
-	xb.wbuf[15] = broadcastRadius
-	xb.wbuf[16] = byte(options)
-	copy(xb.wbuf[17:], data)
-	// ch := xb.registerListener(frameID)
-	if err := xb.writeFrame(14 + len(data)); err != nil {
+	frame := []byte{
+		frameZigBeeTransmitRequest, frameID,
+		byte(dest >> 56), byte(dest >> 48), byte(dest >> 40), byte(dest >> 32),
+		byte(dest >> 24), byte(dest >> 16), byte(dest >> 8), byte(dest),
+		byte(net >> 8), byte(net), broadcastRadius, byte(options),
+	}
+	frame = append(frame, data...)
+	if err := xb.writeFrame(frame); err != nil {
 		return err
 	}
-	// frame := <-ch
-	// xb.unregisterListener(frameID)
 	return nil
-	// if len(frame) < 5 {
-	// 	return nil, errors.New("xbee: short frame for AT command response")
-	// }
-	// if frame[0] != frameLocalATCommandResponse {
-	// 	return nil, fmt.Errorf("xbee: expected AT command response frame type 0x%02x got 0x%02x", frameLocalATCommandResponse, frame[0])
-	// }
-	// if frame[2] != cmd[0] || frame[3] != cmd[1] {
-	// 	return nil, fmt.Errorf("xbee: expected AT command response cmd %02x%02x got %02x%02x", cmd[0], cmd[1], frame[2], frame[3])
-	// }
-	// switch frame[4] {
-	// case 0: // Ok
-	// case 1:
-	// 	return nil, ErrResponse
-	// case 2:
-	// 	return nil, ErrInvalidCommand
-	// case 3:
-	// 	return nil, ErrInvalidParameter
-	// default:
-	// 	return nil, fmt.Errorf("xbee: unknown error %d", frame[4])
-	// }
-	// return frame[5:], nil
 }
 
-func (xb *XBee) registerListener(frameID byte) chan Event {
+func (xb *XBee) registerListener() (byte, chan Event, error) {
 	xb.mu.Lock()
 	defer xb.mu.Unlock()
-	ch := make(chan Event, 1)
-	xb.idMap[frameID] = ch
-	return ch
+	for range 255 {
+		xb.frameID++
+		if xb.frameID == 0 {
+			xb.frameID = 1
+		}
+		if _, exists := xb.idMap[xb.frameID]; exists {
+			continue
+		}
+		ch := make(chan Event, 1)
+		xb.idMap[xb.frameID] = ch
+		return xb.frameID, ch, nil
+	}
+	return 0, nil, errors.New("xbee: all frame IDs are in use")
 }
 
 func (xb *XBee) unregisterListener(frameID byte) {
@@ -1026,40 +1069,71 @@ func (xb *XBee) unregisterListener(frameID byte) {
 }
 
 func (xb *XBee) nextFrameID() byte {
-	xb.frameID++
-	if xb.frameID == 0 {
-		xb.frameID = 1
+	xb.mu.Lock()
+	defer xb.mu.Unlock()
+	for range 255 {
+		xb.frameID++
+		if xb.frameID == 0 {
+			xb.frameID = 1
+		}
+		if _, exists := xb.idMap[xb.frameID]; !exists {
+			return xb.frameID
+		}
 	}
-	return xb.frameID
+	return 0
 }
 
-func (xb *XBee) writeFrame(n int) error {
-	if n < 0 || n > 65535 {
-		return fmt.Errorf("xbee: cannot write frame of size %d", n)
+func (xb *XBee) waitForEvent(ch <-chan Event) (Event, error) {
+	select {
+	case ev := <-ch:
+		return ev, nil
+	case <-xb.done:
+		return nil, ErrClosed
 	}
-	// length of frame
-	xb.wbuf[1] = byte(n >> 8)
-	xb.wbuf[2] = byte(n & 0xff)
-	// calculate checksum
+}
+
+func (xb *XBee) writeFrame(payload []byte) error {
+	if len(payload) > 65535 {
+		return fmt.Errorf("xbee: cannot write frame of size %d", len(payload))
+	}
+	frame := make([]byte, len(payload)+4)
+	frame[0] = frameDelimiter
+	frame[1] = byte(len(payload) >> 8)
+	frame[2] = byte(len(payload))
+	copy(frame[3:], payload)
 	var checksum byte
-	for _, v := range xb.wbuf[3 : 3+n] {
+	for _, v := range payload {
 		checksum += v
 	}
-	xb.wbuf[3+n] = 0xff - checksum
-	_, err := xb.port.Write(xb.wbuf[:4+n])
-	return err
+	frame[len(frame)-1] = 0xff - checksum
+
+	xb.writeMu.Lock()
+	defer xb.writeMu.Unlock()
+	select {
+	case <-xb.done:
+		return ErrClosed
+	default:
+	}
+	n, err := xb.port.Write(frame)
+	if err != nil {
+		return err
+	}
+	if n != len(frame) {
+		return io.ErrShortWrite
+	}
+	return nil
 }
 
 func (xb *XBee) readLoop() error {
+	defer func() {
+		xb.doneOnce.Do(func() {
+			close(xb.done)
+		})
+		close(xb.eventCh)
+		close(xb.readerDone)
+	}()
 	rd := bufio.NewReader(xb.port)
-	buf := make([]byte, 256)
 	for {
-		if buf == nil {
-			buf = make([]byte, 256)
-		} else {
-			buf = buf[:cap(buf)]
-		}
-
 		// Read frame delimiter
 		if b, err := rd.ReadByte(); err != nil {
 			return err
@@ -1068,17 +1142,13 @@ func (xb *XBee) readLoop() error {
 			continue
 		}
 		// Read frame length
-		buf = buf[:2]
-		if _, err := io.ReadFull(rd, buf); err != nil {
+		var header [2]byte
+		if _, err := io.ReadFull(rd, header[:]); err != nil {
 			return err
 		}
-		frameLen := (int(buf[0]) << 8) | int(buf[1])
+		frameLen := (int(header[0]) << 8) | int(header[1])
 		// +1 for checksum
-		if cap(buf) < frameLen+1 {
-			buf = make([]byte, frameLen+1)
-		} else {
-			buf = buf[:frameLen+1]
-		}
+		buf := make([]byte, frameLen+1)
 		if _, err := io.ReadFull(rd, buf); err != nil {
 			return err
 		}
@@ -1088,80 +1158,12 @@ func (xb *XBee) readLoop() error {
 		}
 		if checksum != 0xff {
 			log.Printf("xbee: bad frame checksum %02x\n", checksum)
-		} else if frameLen < 2 {
-			// Normal frames have at least 2 bytes for type and ID
-			log.Println("xbee: tiny frame received")
 		} else {
-			buf = buf[:len(buf)-1]
-
-			var frameID byte
-			var ev Event
-			switch buf[0] {
-			case frameModemStatus:
-				ev = ModemStatus(buf[1])
-			case frameLocalATCommandResponse:
-				frameID = buf[1]
-				ev = &ATCommandResponse{
-					ATCommand:     ATCommand([2]byte{buf[2], buf[3]}),
-					CommandStatus: CommandStatus(buf[4]),
-					Data:          buf[5:],
-				}
-				if len(buf) > 5 {
-					buf = nil
-				}
-			case frameRemoteATCommandResponse:
-				frameID = buf[1]
-				ev = &RemoteATCommandResponse{
-					Address: (uint64(buf[2]) << 56) | (uint64(buf[3]) << 48) |
-						(uint64(buf[4]) << 40) | (uint64(buf[5]) << 32) |
-						(uint64(buf[6]) << 24) | (uint64(buf[7]) << 16) |
-						(uint64(buf[8]) << 8) | uint64(buf[9]),
-					Address16:     (uint16(buf[10]) << 8) | uint16(buf[11]),
-					ATCommand:     ATCommand([2]byte{buf[12], buf[13]}),
-					CommandStatus: CommandStatus(buf[14]),
-					Data:          buf[15:],
-				}
-				if len(buf) > 15 {
-					buf = nil
-				}
-			case frameZigBeeExtendedTransmitStatus:
-				frameID = buf[1]
-				ev = &TransmitStatus{
-					DestinationAddress: (uint16(buf[2]) << 8) | uint16(buf[3]),
-					RetryCount:         int(buf[4]),
-					DeliveryStatus:     DeliveryStatus(buf[5]),
-					DiscoveryStatus:    DiscoveryStatus(buf[6]),
-				}
-			case frameZigBeeReceivePacket:
-				ev = &ReceivePacket{
-					SourceAddress: (uint64(buf[1]) << 56) | (uint64(buf[2]) << 48) |
-						(uint64(buf[3]) << 40) | (uint64(buf[4]) << 32) |
-						(uint64(buf[5]) << 24) | (uint64(buf[6]) << 16) |
-						(uint64(buf[7]) << 8) | uint64(buf[8]),
-					SourceAddress16: (uint16(buf[9]) << 8) | uint16(buf[10]),
-					ReceiveOptions:  ReceiveOption(buf[11]),
-					Data:            buf[12:],
-				}
-				buf = nil
-			case frameRouteRecordIndicator:
-				rri := &RouteRecordIndicator{
-					SourceAddress: (uint64(buf[1]) << 56) | (uint64(buf[2]) << 48) |
-						(uint64(buf[3]) << 40) | (uint64(buf[4]) << 32) |
-						(uint64(buf[5]) << 24) | (uint64(buf[6]) << 16) |
-						(uint64(buf[7]) << 8) | uint64(buf[8]),
-					SourceAddress16: (uint16(buf[9]) << 8) | uint16(buf[10]),
-					ReceiveOptions:  ReceiveOption(buf[11]),
-				}
-				for i := 0; i < int(buf[12]); i++ {
-					rri.Addresses = append(rri.Addresses, (uint16(buf[13+i])<<8)|uint16(buf[14+i]))
-				}
-				ev = rri
-				buf = nil
-			default:
-				ev = UnknownFrame(buf)
-				buf = nil
+			frameID, ev, err := decodeFrame(buf[:len(buf)-1])
+			if err != nil {
+				log.Printf("xbee: invalid frame: %s", err)
+				continue
 			}
-
 			var ch chan Event
 			if frameID != 0 {
 				xb.mu.Lock()
@@ -1171,18 +1173,102 @@ func (xb *XBee) readLoop() error {
 			if ch != nil {
 				select {
 				case ch <- ev:
+				case <-xb.done:
+					return nil
 				default:
-					// Should never happen but better to be safe
 					log.Println("xbee: internal event channel full")
 				}
 			} else {
 				select {
 				case xb.eventCh <- ev:
+				case <-xb.done:
+					return nil
 				default:
 					log.Println("xbee: event channel full")
 				}
 			}
 		}
+	}
+}
+
+func decodeFrame(frame []byte) (byte, Event, error) {
+	if len(frame) < 2 {
+		return 0, nil, errors.New("frame is too short")
+	}
+
+	switch frame[0] {
+	case frameModemStatus:
+		return 0, ModemStatus(frame[1]), nil
+	case frameLocalATCommandResponse:
+		if len(frame) < 5 {
+			return 0, nil, fmt.Errorf("local AT response is too short: %d bytes", len(frame))
+		}
+		return frame[1], &ATCommandResponse{
+			ATCommand:     ATCommand([2]byte{frame[2], frame[3]}),
+			CommandStatus: CommandStatus(frame[4]),
+			Data:          frame[5:],
+		}, nil
+	case frameRemoteATCommandResponse:
+		if len(frame) < 15 {
+			return 0, nil, fmt.Errorf("remote AT response is too short: %d bytes", len(frame))
+		}
+		return frame[1], &RemoteATCommandResponse{
+			Address: (uint64(frame[2]) << 56) | (uint64(frame[3]) << 48) |
+				(uint64(frame[4]) << 40) | (uint64(frame[5]) << 32) |
+				(uint64(frame[6]) << 24) | (uint64(frame[7]) << 16) |
+				(uint64(frame[8]) << 8) | uint64(frame[9]),
+			Address16:     (uint16(frame[10]) << 8) | uint16(frame[11]),
+			ATCommand:     ATCommand([2]byte{frame[12], frame[13]}),
+			CommandStatus: CommandStatus(frame[14]),
+			Data:          frame[15:],
+		}, nil
+	case frameZigBeeExtendedTransmitStatus:
+		if len(frame) < 7 {
+			return 0, nil, fmt.Errorf("transmit status is too short: %d bytes", len(frame))
+		}
+		return frame[1], &TransmitStatus{
+			DestinationAddress: (uint16(frame[2]) << 8) | uint16(frame[3]),
+			RetryCount:         int(frame[4]),
+			DeliveryStatus:     DeliveryStatus(frame[5]),
+			DiscoveryStatus:    DiscoveryStatus(frame[6]),
+		}, nil
+	case frameZigBeeReceivePacket:
+		if len(frame) < 12 {
+			return 0, nil, fmt.Errorf("receive packet is too short: %d bytes", len(frame))
+		}
+		return 0, &ReceivePacket{
+			SourceAddress: (uint64(frame[1]) << 56) | (uint64(frame[2]) << 48) |
+				(uint64(frame[3]) << 40) | (uint64(frame[4]) << 32) |
+				(uint64(frame[5]) << 24) | (uint64(frame[6]) << 16) |
+				(uint64(frame[7]) << 8) | uint64(frame[8]),
+			SourceAddress16: (uint16(frame[9]) << 8) | uint16(frame[10]),
+			ReceiveOptions:  ReceiveOption(frame[11]),
+			Data:            frame[12:],
+		}, nil
+	case frameRouteRecordIndicator:
+		if len(frame) < 13 {
+			return 0, nil, fmt.Errorf("route record is too short: %d bytes", len(frame))
+		}
+		addressCount := int(frame[12])
+		if len(frame) < 13+addressCount*2 {
+			return 0, nil, fmt.Errorf("route record has %d addresses but only %d address bytes", addressCount, len(frame)-13)
+		}
+		rri := &RouteRecordIndicator{
+			SourceAddress: (uint64(frame[1]) << 56) | (uint64(frame[2]) << 48) |
+				(uint64(frame[3]) << 40) | (uint64(frame[4]) << 32) |
+				(uint64(frame[5]) << 24) | (uint64(frame[6]) << 16) |
+				(uint64(frame[7]) << 8) | uint64(frame[8]),
+			SourceAddress16: (uint16(frame[9]) << 8) | uint16(frame[10]),
+			ReceiveOptions:  ReceiveOption(frame[11]),
+			Addresses:       make([]uint16, addressCount),
+		}
+		for i := range addressCount {
+			offset := 13 + i*2
+			rri.Addresses[i] = (uint16(frame[offset]) << 8) | uint16(frame[offset+1])
+		}
+		return 0, rri, nil
+	default:
+		return 0, UnknownFrame(frame), nil
 	}
 }
 

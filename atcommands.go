@@ -371,6 +371,9 @@ func (c *Commander) EndDeviceAssociation() (byte, error) {
 	if err != nil {
 		return 0, err
 	}
+	if err := requireResponseLength("EndDeviceAssociation", b, 1); err != nil {
+		return 0, err
+	}
 	fmt.Printf("%v\n", b)
 	return b[0], nil
 }
@@ -378,6 +381,9 @@ func (c *Commander) EndDeviceAssociation() (byte, error) {
 func (c *Commander) CoordinatorAssociation() (byte, error) {
 	b, err := c.d.atCommand(atCoordinatorAssociation, nil)
 	if err != nil {
+		return 0, err
+	}
+	if err := requireResponseLength("CoordinatorAssociation", b, 1); err != nil {
 		return 0, err
 	}
 	fmt.Printf("%v\n", b)

@@ -22,13 +22,16 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer port.Close() //nolint:errcheck
 
 	xb, err := xbee.Open(port)
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer xb.Close()
+	defer func() {
+		if err := xb.Close(); err != nil {
+			log.Printf("Error closing XBee device: %s", err)
+		}
+	}()
 
 	go func() {
 		ch := xb.EventChan()
