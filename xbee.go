@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -433,18 +433,20 @@ type UnknownFrame []byte
 
 type XBee struct {
 	Commander
-	port           io.ReadWriteCloser
-	requestTimeout time.Duration
-	writeGate      chan struct{}
-	eventCh        chan Event
-	done           chan struct{}
-	readerDone     chan struct{}
-	doneOnce       sync.Once
-	portCloseOnce  sync.Once
-	closeErr       error
-	mu             sync.Mutex
-	frameID        byte
-	idMap          map[byte]chan Event
+	port             io.ReadWriteCloser
+	requestTimeout   time.Duration
+	writeGate        chan struct{}
+	eventCh          chan Event
+	done             chan struct{}
+	closeRequested   chan struct{}
+	readerDone       chan struct{}
+	doneOnce         sync.Once
+	closeRequestOnce sync.Once
+	portCloseOnce    sync.Once
+	closeErr         error
+	mu               sync.Mutex
+	frameID          byte
+	idMap            map[byte]chan Event
 }
 
 type Event any
@@ -528,6 +530,7 @@ func OpenWithOptions(device io.ReadWriteCloser, opts OpenOptions) (*XBee, error)
 		writeGate:      make(chan struct{}, 1),
 		eventCh:        make(chan Event, opts.eventBuffer()),
 		done:           make(chan struct{}),
+		closeRequested: make(chan struct{}),
 		readerDone:     make(chan struct{}),
 		requestTimeout: opts.RequestTimeout,
 		idMap:          make(map[byte]chan Event),
@@ -535,7 +538,11 @@ func OpenWithOptions(device io.ReadWriteCloser, opts OpenOptions) (*XBee, error)
 	go func() {
 		err := xb.readLoop()
 		if err != nil {
-			log.Printf("Error during read loop: %s", err)
+			select {
+			case <-xb.closeRequested:
+			default:
+				slog.Warn("XBee read loop stopped unexpectedly", "err", err)
+			}
 		}
 	}()
 	xb.d = xb
@@ -550,6 +557,9 @@ func (opts OpenOptions) eventBuffer() int {
 }
 
 func (xb *XBee) Close() error {
+	xb.closeRequestOnce.Do(func() {
+		close(xb.closeRequested)
+	})
 	xb.doneOnce.Do(func() {
 		close(xb.done)
 	})
@@ -1298,7 +1308,7 @@ func (xb *XBee) readLoop() error {
 		if b, err := rd.ReadByte(); err != nil {
 			return err
 		} else if b != frameDelimiter {
-			log.Printf("xbee.readLoop: received 0x%02x while looking for frame delimiter\n", b)
+			slog.Debug("discarding byte while looking for XBee frame delimiter", "byte", b)
 			continue
 		}
 		// Read frame length
@@ -1317,11 +1327,11 @@ func (xb *XBee) readLoop() error {
 			checksum += b
 		}
 		if checksum != 0xff {
-			log.Printf("xbee: bad frame checksum %02x\n", checksum)
+			slog.Warn("dropping XBee frame with invalid checksum", "checksum", checksum, "frame_length", frameLen)
 		} else {
 			frameID, ev, err := decodeFrame(buf[:len(buf)-1])
 			if err != nil {
-				log.Printf("xbee: invalid frame: %s", err)
+				slog.Warn("dropping malformed XBee frame", "frame_length", frameLen, "err", err)
 				continue
 			}
 			var ch chan Event
@@ -1336,7 +1346,8 @@ func (xb *XBee) readLoop() error {
 				case <-xb.done:
 					return nil
 				default:
-					log.Println("xbee: internal event channel full")
+					slog.Warn("dropping XBee response because its request queue is full",
+						"frame_id", frameID, "event_type", fmt.Sprintf("%T", ev))
 				}
 			} else {
 				select {
@@ -1344,7 +1355,8 @@ func (xb *XBee) readLoop() error {
 				case <-xb.done:
 					return nil
 				default:
-					log.Println("xbee: event channel full")
+					slog.Warn("dropping unsolicited XBee event because the event queue is full",
+						"event_type", fmt.Sprintf("%T", ev))
 				}
 			}
 		}
