@@ -3,9 +3,9 @@ package xbee
 import (
 	"io"
 
-	"github.com/samofly/serial"
+	"samuelks.com/serial"
 )
 
 func OpenPort(dev string, baud int) (io.ReadWriteCloser, error) {
-	return serial.Open(dev, baud)
+	return serial.Open(dev, serial.Mode{BaudRate: baud, DataBits: 8})
 }

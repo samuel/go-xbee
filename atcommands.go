@@ -1,5 +1,7 @@
 package xbee
 
+import "fmt"
+
 type ATCommand [2]byte
 
 // Addressing commands
@@ -109,6 +111,9 @@ var (
 	// CH - Operating Channel
 	// DA - Force Disassociation
 
+	atEndDeviceAssociation   = ATCommand([2]byte{'A', '1'})
+	atCoordinatorAssociation = ATCommand([2]byte{'A', '2'})
+
 	// Extended PAN ID. Set/read the 64-bit extended PAN ID. If set to 0,
 	// the coordinator will select a random extended PAN ID, and the
 	// router / end device will join any extended PAN ID. Changes to ID
@@ -151,6 +156,13 @@ var (
 	// Default: 0
 	atNodeDiscoveryOptions = ATCommand([2]byte{'N', 'O'})
 
+	// Aggregate Routing Notification. Set/read the periodic time for
+	// broadcasting aggregate route messages. If used, these messages
+	// enable many-to-one routing to the broadcasting device. Set AR to 0x00
+	// to send only one broadcast, to 0xFF to disable broadcasts, or to other
+	// values for periodic broadcasts in 10 second units.
+	atAggregateRoutingNotification = ATCommand([2]byte{'A', 'R'})
+
 // SC - Scan Channels
 // SD - Scan Duration
 // ZS - ZigBee Stack Profile
@@ -158,7 +170,6 @@ var (
 // JV - Channel Verification
 // NW - Network Watchdog Timeout
 // JN - Join Notification
-// AR - Aggregate Routing Notification
 // DJ - Disable Joining
 // II - Initial ID
 )
@@ -319,3 +330,56 @@ var (
 )
 
 var standardDataRates = []int{1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200}
+
+type Commander struct {
+	d interface {
+		atCommand(ATCommand, []byte) ([]byte, error)
+	}
+}
+type remoteDevice struct {
+	remoteAddr   uint64
+	remoteAddr16 uint16
+	opts         TransmitOption
+	d            interface {
+		remoteATCommand(remoteAddr uint64, remoteAddr16 uint16, opts TransmitOption, cmd ATCommand, val []byte) ([]byte, error)
+	}
+}
+
+func (rd *remoteDevice) atCommand(cmd ATCommand, val []byte) ([]byte, error) {
+	return rd.d.remoteATCommand(rd.remoteAddr, rd.remoteAddr16, rd.opts, cmd, val)
+}
+
+// FirmwareVersion returns the versin of the XBee firmware.
+// The firmware version returns 4 hexadecimal values (2 bytes) “ABCD”.
+// Digits ABC are the main release number and D is the revision number
+// from the main release. “B” is a variant designator (0=coordinator AT,
+// 1=coordinated API, 2=router AT, 3=router API, 8=end device AT,
+// 9=end device API).
+func (c *Commander) FirmwareVersion() (uint16, error) {
+	b, err := c.d.atCommand(atFirmwareVersion, nil)
+	if err != nil {
+		return 0, err
+	}
+	if len(b) != 2 {
+		return 0, fmt.Errorf("xbee.FirmwareVersion: expected 2 byte response got %d", len(b))
+	}
+	return (uint16(b[0]) << 8) | uint16(b[1]), nil
+}
+
+func (c *Commander) EndDeviceAssociation() (byte, error) {
+	b, err := c.d.atCommand(atEndDeviceAssociation, nil)
+	if err != nil {
+		return 0, err
+	}
+	fmt.Printf("%v\n", b)
+	return b[0], nil
+}
+
+func (c *Commander) CoordinatorAssociation() (byte, error) {
+	b, err := c.d.atCommand(atCoordinatorAssociation, nil)
+	if err != nil {
+		return 0, err
+	}
+	fmt.Printf("%v\n", b)
+	return b[0], nil
+}

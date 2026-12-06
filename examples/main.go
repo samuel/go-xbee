@@ -7,7 +7,7 @@ import (
 	"log"
 	"time"
 
-	"github.com/samuel/go-xbee/xbee"
+	"samuelks.com/xbee"
 )
 
 var (
@@ -22,7 +22,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer port.Close()
+	defer port.Close() //nolint:errcheck
 
 	xb, err := xbee.Open(port)
 	if err != nil {

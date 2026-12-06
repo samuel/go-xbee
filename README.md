@@ -1,2 +1,1 @@
-Go package to communicate with xbee devices.
-============================================
+# Go package to communicate with XBee devices.

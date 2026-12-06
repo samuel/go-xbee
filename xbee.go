@@ -13,15 +13,41 @@ import (
 	"time"
 )
 
+// https://www.digi.com/resources/documentation/digidocs/PDFs/90002273.pdf
+// https://www.digi.com/resources/documentation/Digidocs/90002002/Containers/cont_frame_descriptions.htm?TocPath=Frame%20descriptions|_____0
+
 const (
-	frameDelimiter             = 0x7e
-	frameATCommand             = 0x08
-	frameATCommandQueue        = 0x09
-	frameZigBeeTransmitRequest = 0x10
-	frameATCommandResponse     = 0x88
-	frameModemStatus           = 0x8a
-	frameZigBeeTransmitStatus  = 0x8b
-	frameZigBeeReceivePacket   = 0x90
+	frameDelimiter = 0x7e
+	// frame64BitTransmitRequest = 0x00
+	// frame16BitTransmitRequest = 0x01
+	frameLocalATCommandRequest    = 0x08
+	frameQueueLocalATCommandQueue = 0x09
+	frameZigBeeTransmitRequest    = 0x10
+	// frameExplicitAddressingCommandRequest = 0x11
+	frameRemoteATCommandRequest = 0x17
+	frameCreateSourceRoute      = 0x21 // https://www.digi.com/resources/documentation/Digidocs/90002002/Reference/r_frame_0x21.htm?TocPath=Frame%20descriptions|_____6
+	// frameBLEUnlockRequest                 = 0x2C
+	// frameUserDataRelayInput               = 0x2D
+	// frameSecureSessionControl             = 0x2E
+	// frame64BitReceivePacket               = 0x80
+	// frame16BitReceivePacket               = 0x81
+	// frame64BitIOSampleIndicator           = 0x82
+	// frame16BitIOSampleIndicator           = 0x83
+	frameLocalATCommandResponse = 0x88
+	// frameTransmitStatus = 0x89
+	frameModemStatus                  = 0x8a
+	frameZigBeeExtendedTransmitStatus = 0x8b
+	frameZigBeeReceivePacket          = 0x90
+	// frameExplicitReceiveIndicator = 0x91
+	// frameIOSampleIndicator        = 0x92
+	frameRemoteATCommandResponse = 0x97
+	// frameExtendedModemStatus      = 0x98
+	// frameOTAFirmwareUpdateStatus = 0xA0 // https://www.digi.com/resources/documentation/Digidocs/90002002/Reference/r_frame_0xA0.htm?tocpath=Frame%20descriptions%7C_____17
+	frameRouteRecordIndicator = 0xA1 // https://www.digi.com/resources/documentation/Digidocs/90002002/Reference/r_frame_0xA1.htm?TocPath=Frame%20descriptions|_____18
+	// frameManyToOneRouteRequestIndicator = 0xA3 // https://www.digi.com/resources/documentation/Digidocs/90002002/Reference/r_frame_0xA3.htm?TocPath=Frame%20descriptions|_____19
+	// frameBLEUnlockResponse        = 0xAC
+	// frameUserDataRelayOutput      = 0xAD
+	// frameSecureSessionResoinse    = 0xAE
 )
 
 var (
@@ -34,6 +60,37 @@ type ErrInvalidCommand string
 
 func (e ErrInvalidCommand) Error() string {
 	return fmt.Sprintf("xbee: invalid command %s", string(e))
+}
+
+type ManufacturerID uint16
+
+const (
+	ManufacturerIDDigi ManufacturerID = 0x101E
+)
+
+func (m ManufacturerID) String() string {
+	switch m {
+	case ManufacturerIDDigi:
+		return "Digi"
+	}
+	return fmt.Sprintf("0x%04x", uint16(m))
+}
+
+type ProfileID uint16
+
+const (
+	ProfileIDZigbee           = 0x0000 // ZDP
+	ProfileIDDigi   ProfileID = 0xC105
+)
+
+func (p ProfileID) String() string {
+	switch p {
+	case ProfileIDZigbee:
+		return "Zigbee (ZDP)"
+	case ProfileIDDigi:
+		return "Digi"
+	}
+	return fmt.Sprintf("0x%04x", uint16(p))
 }
 
 type ActiveScanDevice struct {
@@ -54,7 +111,12 @@ type Node struct {
 	DeviceType           DeviceType
 	Status               byte
 	ProfileID            uint16
-	ManufacturerID       uint16
+	ManufacturerID       ManufacturerID
+}
+
+func (n *Node) String() string {
+	return fmt.Sprintf("Serial:%08x NodeID:%q ParentNetworkAddress:%02x DeviceType:%s Status:%d ProfileID:%02x ManufacturerID:%02x",
+		n.SerialNumber, n.NodeID, n.ParentNetworkAddress, n.DeviceType, n.Status, n.ProfileID, n.ManufacturerID)
 }
 
 type DeviceType byte
@@ -109,6 +171,7 @@ func (o NodeDiscoveryOption) String() string {
 
 type SecurityOption int
 
+// Possible bits for SecurityOption.
 const (
 	SOSendUnsecureKeyOTA SecurityOption = 1
 	SOUseTrustCenter     SecurityOption = 2
@@ -139,6 +202,7 @@ func (o SecurityOption) String() string {
 
 type ModemStatus byte
 
+// Possible values for ModemStatus.
 const (
 	MSHardwareReset              ModemStatus = 0
 	MSWatchdogTimerReset         ModemStatus = 1
@@ -314,6 +378,13 @@ type ReceivePacket struct {
 	Data            []byte
 }
 
+type RouteRecordIndicator struct {
+	SourceAddress   uint64
+	SourceAddress16 uint16
+	ReceiveOptions  ReceiveOption
+	Addresses       []uint16
+}
+
 type CommandStatus byte
 
 const (
@@ -346,9 +417,18 @@ type ATCommandResponse struct {
 	Data          []byte
 }
 
+type RemoteATCommandResponse struct {
+	Address       uint64
+	Address16     uint16
+	ATCommand     ATCommand
+	CommandStatus CommandStatus
+	Data          []byte
+}
+
 type UnknownFrame []byte
 
 type XBee struct {
+	Commander
 	port    io.ReadWriter
 	wbuf    []byte
 	frameID byte
@@ -357,7 +437,7 @@ type XBee struct {
 	idMap   map[byte]chan Event
 }
 
-type Event interface{}
+type Event any
 
 const (
 	AddressCoordinator uint64 = 0x0000000000000000
@@ -370,6 +450,7 @@ type TransmitOption byte
 
 const (
 	TODisableRetriesAndRouteRepair TransmitOption = 0x01
+	TOApplyChanges                 TransmitOption = 0x02
 	TOEnableAPSEncryption          TransmitOption = 0x20
 	TOExtendedTxTimeout            TransmitOption = 0x40
 )
@@ -415,6 +496,7 @@ func Open(device io.ReadWriter) (*XBee, error) {
 			log.Printf("Error during read loop: %s", err)
 		}
 	}()
+	xb.Commander.d = xb
 	return xb, nil
 }
 
@@ -431,7 +513,7 @@ func (xb *XBee) atCommand(cmd ATCommand, val []byte) ([]byte, error) {
 		return nil, fmt.Errorf("xbee: value too long for at command write (%d bytes)", len(val))
 	}
 	frameID := xb.nextFrameID()
-	xb.wbuf[3] = frameATCommand
+	xb.wbuf[3] = frameLocalATCommandRequest
 	xb.wbuf[4] = frameID
 	xb.wbuf[5] = cmd[0]
 	xb.wbuf[6] = cmd[1]
@@ -452,6 +534,56 @@ func (xb *XBee) atCommand(cmd ATCommand, val []byte) ([]byte, error) {
 		return nil, err
 	}
 	return res.Data, nil
+}
+
+func (xb *XBee) remoteATCommand(remoteAddr uint64, remoteAddr16 uint16, opts TransmitOption, cmd ATCommand, val []byte) ([]byte, error) {
+	if len(val) > 65536-20 {
+		return nil, fmt.Errorf("xbee: value too long for at command write (%d bytes)", len(val))
+	}
+	frameID := xb.nextFrameID()
+	xb.wbuf[3] = frameRemoteATCommandRequest
+	xb.wbuf[4] = frameID
+	xb.wbuf[5] = byte(remoteAddr >> 56)
+	xb.wbuf[6] = byte(remoteAddr >> 48)
+	xb.wbuf[7] = byte(remoteAddr >> 40)
+	xb.wbuf[8] = byte(remoteAddr >> 32)
+	xb.wbuf[9] = byte(remoteAddr >> 24)
+	xb.wbuf[10] = byte(remoteAddr >> 16)
+	xb.wbuf[11] = byte(remoteAddr >> 8)
+	xb.wbuf[12] = byte(remoteAddr)
+	xb.wbuf[13] = byte(remoteAddr16 >> 8)
+	xb.wbuf[14] = byte(remoteAddr16 & 0xff)
+	xb.wbuf[15] = byte(opts)
+	xb.wbuf[16] = cmd[0]
+	xb.wbuf[17] = cmd[1]
+	if len(val) != 0 {
+		copy(xb.wbuf[18:], val)
+	}
+	ch := xb.registerListener(frameID)
+	defer xb.unregisterListener(frameID)
+	if err := xb.writeFrame(15 + len(val)); err != nil {
+		return nil, err
+	}
+	ev := <-ch
+	res, ok := ev.(*RemoteATCommandResponse)
+	if !ok {
+		return nil, fmt.Errorf("xbee: wrong frame, expected AT response got %T", ev)
+	}
+	if err := validateRemoteATResponse(cmd, res); err != nil {
+		return nil, err
+	}
+	return res.Data, nil
+}
+
+func (xb *XBee) RemoteDevice(remoteAddr uint64, remoteAddr16 uint16, opts TransmitOption) *Commander {
+	return &Commander{
+		d: &remoteDevice{
+			remoteAddr:   remoteAddr,
+			remoteAddr16: remoteAddr16,
+			opts:         opts,
+			d:            xb,
+		},
+	}
 }
 
 func (xb *XBee) SerialNumber() (uint64, error) {
@@ -498,23 +630,6 @@ func (xb *XBee) DeviceTypeIdentifier() (uint32, error) {
 		did |= uint32(b)
 	}
 	return did, err
-}
-
-// FirmwareVersion returns the versin of the XBee firmware.
-// The firmware version returns 4 hexadecimal values (2 bytes) “ABCD”.
-// Digits ABC are the main release number and D is the revision number
-// from the main release. “B” is a variant designator (0=coordinator AT,
-// 1=coordinated API, 2=router AT, 3=router API, 8=end device AT,
-// 9=end device API).
-func (xb *XBee) FirmwareVersion() (uint16, error) {
-	b, err := xb.atCommand(atFirmwareVersion, nil)
-	if err != nil {
-		return 0, err
-	}
-	if len(b) != 2 {
-		return 0, fmt.Errorf("xbee.FirmwareVersion: expected 2 byte response got %d", len(b))
-	}
-	return (uint16(b[0]) << 8) | uint16(b[1]), nil
 }
 
 func (xb *XBee) HardwareVersion() (uint16, error) {
@@ -566,6 +681,27 @@ func (xb *XBee) SetInterfaceDataRate(baud int) error {
 		byte(si >> 8),
 		byte(si & 0xff),
 	}
+	_, err := xb.atCommand(atInterfaceDataRate, buf)
+	return err
+}
+
+// AggregateRoutingNotification returns the periodic time for
+// broadcasting aggregate route messages. If used, these messages
+// enable many-to-one routing to the broadcasting device. Set AR to 0x00
+// to send only one broadcast, to 0xFF to disable broadcasts, or to other
+// values for periodic broadcasts in 10 second units.
+func (xb *XBee) AggregateRoutingNotification() (byte, error) {
+	b, err := xb.atCommand(atInterfaceDataRate, nil)
+	return byte(decodeUint(b)), err
+}
+
+// SetAggregateRoutingNotification sets the periodic time for
+// broadcasting aggregate route messages. If used, these messages
+// enable many-to-one routing to the broadcasting device. Set AR to 0x00
+// to send only one broadcast, to 0xFF to disable broadcasts, or to other
+// values for periodic broadcasts in 10 second units.
+func (xb *XBee) SetAggregateRoutingNotification(units byte) error {
+	buf := []byte{units}
 	_, err := xb.atCommand(atInterfaceDataRate, buf)
 	return err
 }
@@ -691,7 +827,7 @@ func (xb *XBee) Write() error {
 
 func (xb *XBee) NodeDiscover(wait time.Duration) ([]*Node, error) {
 	frameID := xb.nextFrameID()
-	xb.wbuf[3] = frameATCommand
+	xb.wbuf[3] = frameLocalATCommandRequest
 	xb.wbuf[4] = frameID
 	xb.wbuf[5] = atNodeDiscover[0]
 	xb.wbuf[6] = atNodeDiscover[1]
@@ -741,14 +877,14 @@ func (xb *XBee) NodeDiscover(wait time.Duration) ([]*Node, error) {
 		n.DeviceType = DeviceType(res.Data[2])
 		n.Status = res.Data[3]
 		n.ProfileID = (uint16(res.Data[4]) << 8) | uint16(res.Data[5])
-		n.ManufacturerID = (uint16(res.Data[6]) << 8) | uint16(res.Data[7])
+		n.ManufacturerID = ManufacturerID((uint16(res.Data[6]) << 8) | uint16(res.Data[7]))
 		nodes = append(nodes, n)
 	}
 }
 
 func (xb *XBee) ActiveScan(wait time.Duration) ([]*ActiveScanDevice, error) {
 	frameID := xb.nextFrameID()
-	xb.wbuf[3] = frameATCommand
+	xb.wbuf[3] = frameLocalATCommandRequest
 	xb.wbuf[4] = frameID
 	xb.wbuf[5] = atActiveScan[0]
 	xb.wbuf[6] = atActiveScan[1]
@@ -807,6 +943,24 @@ func validateATResponse(cmd ATCommand, res *ATCommandResponse) error {
 	return nil
 }
 
+func validateRemoteATResponse(cmd ATCommand, res *RemoteATCommandResponse) error {
+	if res.ATCommand != cmd {
+		return fmt.Errorf("xbee: expected AT command response cmd %02x%02x got %02x%02x", cmd[0], cmd[1], res.ATCommand[0], res.ATCommand[1])
+	}
+	switch res.CommandStatus {
+	case CSOK: // OK
+	case CSError:
+		return ErrResponse
+	case CSInvalidCommand:
+		return ErrInvalidCommand(string(cmd[:]))
+	case CSInvalidParameter:
+		return ErrInvalidParameter
+	default:
+		return fmt.Errorf("xbee: unknown error %d", res.CommandStatus)
+	}
+	return nil
+}
+
 func (xb *XBee) Transmit(dest uint64, net uint16, broadcastRadius byte, options TransmitOption, data []byte) error {
 	if len(data) > 65536-20 {
 		return fmt.Errorf("xbee: data too long for transmit (%d bytes)", len(data))
@@ -837,8 +991,8 @@ func (xb *XBee) Transmit(dest uint64, net uint16, broadcastRadius byte, options 
 	// if len(frame) < 5 {
 	// 	return nil, errors.New("xbee: short frame for AT command response")
 	// }
-	// if frame[0] != frameATCommandResponse {
-	// 	return nil, fmt.Errorf("xbee: expected AT command response frame type 0x%02x got 0x%02x", frameATCommandResponse, frame[0])
+	// if frame[0] != frameLocalATCommandResponse {
+	// 	return nil, fmt.Errorf("xbee: expected AT command response frame type 0x%02x got 0x%02x", frameLocalATCommandResponse, frame[0])
 	// }
 	// if frame[2] != cmd[0] || frame[3] != cmd[1] {
 	// 	return nil, fmt.Errorf("xbee: expected AT command response cmd %02x%02x got %02x%02x", cmd[0], cmd[1], frame[2], frame[3])
@@ -945,7 +1099,7 @@ func (xb *XBee) readLoop() error {
 			switch buf[0] {
 			case frameModemStatus:
 				ev = ModemStatus(buf[1])
-			case frameATCommandResponse:
+			case frameLocalATCommandResponse:
 				frameID = buf[1]
 				ev = &ATCommandResponse{
 					ATCommand:     ATCommand([2]byte{buf[2], buf[3]}),
@@ -955,7 +1109,22 @@ func (xb *XBee) readLoop() error {
 				if len(buf) > 5 {
 					buf = nil
 				}
-			case frameZigBeeTransmitStatus:
+			case frameRemoteATCommandResponse:
+				frameID = buf[1]
+				ev = &RemoteATCommandResponse{
+					Address: (uint64(buf[2]) << 56) | (uint64(buf[3]) << 48) |
+						(uint64(buf[4]) << 40) | (uint64(buf[5]) << 32) |
+						(uint64(buf[6]) << 24) | (uint64(buf[7]) << 16) |
+						(uint64(buf[8]) << 8) | uint64(buf[9]),
+					Address16:     (uint16(buf[10]) << 8) | uint16(buf[11]),
+					ATCommand:     ATCommand([2]byte{buf[12], buf[13]}),
+					CommandStatus: CommandStatus(buf[14]),
+					Data:          buf[15:],
+				}
+				if len(buf) > 15 {
+					buf = nil
+				}
+			case frameZigBeeExtendedTransmitStatus:
 				frameID = buf[1]
 				ev = &TransmitStatus{
 					DestinationAddress: (uint16(buf[2]) << 8) | uint16(buf[3]),
@@ -973,6 +1142,20 @@ func (xb *XBee) readLoop() error {
 					ReceiveOptions:  ReceiveOption(buf[11]),
 					Data:            buf[12:],
 				}
+				buf = nil
+			case frameRouteRecordIndicator:
+				rri := &RouteRecordIndicator{
+					SourceAddress: (uint64(buf[1]) << 56) | (uint64(buf[2]) << 48) |
+						(uint64(buf[3]) << 40) | (uint64(buf[4]) << 32) |
+						(uint64(buf[5]) << 24) | (uint64(buf[6]) << 16) |
+						(uint64(buf[7]) << 8) | uint64(buf[8]),
+					SourceAddress16: (uint16(buf[9]) << 8) | uint16(buf[10]),
+					ReceiveOptions:  ReceiveOption(buf[11]),
+				}
+				for i := 0; i < int(buf[12]); i++ {
+					rri.Addresses = append(rri.Addresses, (uint16(buf[13+i])<<8)|uint16(buf[14+i]))
+				}
+				ev = rri
 				buf = nil
 			default:
 				ev = UnknownFrame(buf)

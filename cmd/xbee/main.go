@@ -4,9 +4,12 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"os"
+	"os/signal"
+	"strconv"
 	"time"
 
-	"github.com/samuel/go-xbee/xbee"
+	"samuelks.com/xbee"
 )
 
 var (
@@ -21,7 +24,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer port.Close()
+	defer port.Close() //nolint:errcheck // nothing to do with the error
 
 	xb, err := xbee.Open(port)
 	if err != nil {
@@ -33,6 +36,9 @@ func main() {
 		ch := xb.EventChan()
 		for ev := range ch {
 			fmt.Printf("%+v\n", ev)
+			if rx, ok := ev.(*xbee.ReceivePacket); ok {
+				fmt.Printf("RX: %x\n", rx.Data)
+			}
 		}
 	}()
 
@@ -67,7 +73,7 @@ func main() {
 			log.Fatal(err)
 		} else {
 			for _, n := range nodes {
-				fmt.Printf("\t%+v\n", n)
+				fmt.Printf("\t%v\n", n)
 			}
 		}
 	case "info":
@@ -85,6 +91,11 @@ func main() {
 			log.Fatal(err)
 		} else {
 			fmt.Printf("Node identifier: %s\n", ni)
+		}
+		if v, err := xb.DeviceTypeIdentifier(); err != nil {
+			log.Fatal(err)
+		} else {
+			fmt.Printf("Device Type: %04x\n", v)
 		}
 		if v, err := xb.FirmwareVersion(); err != nil {
 			log.Fatal(err)
@@ -136,5 +147,24 @@ func main() {
 		} else {
 			fmt.Printf("Node discovery options: %s\n", v)
 		}
+	case "send":
+		if flag.NArg() < 3 {
+			fmt.Fprintf(os.Stderr, "Need params: [nodeserial] [data]\n")
+			os.Exit(1)
+		}
+		nodeID, err := strconv.ParseUint(flag.Arg(1), 16, 64)
+		if err != nil {
+			log.Fatal(err)
+		}
+		data := flag.Arg(2)
+		if err := xb.Transmit(nodeID, xbee.Address16Unknown, 0, 0, []byte(data)); err != nil {
+			log.Println(err)
+		}
+		time.Sleep(time.Second * 2)
+	case "recv":
+		// The receive loop always receives so nothing to do.
+		c := make(chan os.Signal, 1)
+		signal.Notify(c, os.Interrupt)
+		<-c
 	}
 }
