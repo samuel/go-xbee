@@ -5,7 +5,8 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
+	"os"
 	"time"
 
 	"samuelks.com/xbee"
@@ -21,16 +22,18 @@ func main() {
 
 	port, err := xbee.OpenPort(*flagDevice, *flagBaud)
 	if err != nil {
-		log.Fatal(err)
+		_, _ = fmt.Fprintf(os.Stderr, "Failed to open serial port: %s\n", err)
+		os.Exit(1)
 	}
 
 	xb, err := xbee.Open(port)
 	if err != nil {
-		log.Fatal(err)
+		_, _ = fmt.Fprintf(os.Stderr, "Failed to open XBee device: %s\n", err)
+		os.Exit(1)
 	}
 	defer func() {
 		if err := xb.Close(); err != nil {
-			log.Printf("Error closing XBee device: %s", err)
+			_, _ = fmt.Fprintf(os.Stderr, "Failed to close XBee device: %s\n", err)
 		}
 	}()
 
@@ -54,7 +57,7 @@ func main() {
 	case "client":
 		for {
 			if _, err := xb.Transmit(context.Background(), xbee.AddressCoordinator, xbee.Address16Unknown, 0, 0, []byte("ping")); err != nil {
-				log.Println(err)
+				slog.Warn("transmit failed", "err", err)
 			}
 			time.Sleep(time.Second * 5)
 		}
