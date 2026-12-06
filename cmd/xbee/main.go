@@ -1,173 +1,294 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
-	"log"
+	"io"
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"time"
 
 	"samuelks.com/xbee"
 )
 
-var (
-	flagBaud   = flag.Int("b", 115200, "Baud rate")
-	flagDevice = flag.String("d", "", "Device path (e.g. /dev/ttyUSB0")
-)
+const usage = `Usage: xbee -d DEVICE [-b BAUD] COMMAND [ARGS]
+
+Commands:
+  info
+  scan [DURATION]
+  discover [DURATION]
+  send SERIAL_HEX DATA
+  recv
+`
 
 func main() {
-	flag.Parse()
+	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
 
-	port, err := xbee.OpenPort(*flagDevice, *flagBaud)
-	if err != nil {
-		log.Fatal(err)
+func run(args []string, out, errOut io.Writer) (runErr error) {
+	flags := flag.NewFlagSet("xbee", flag.ContinueOnError)
+	flags.SetOutput(errOut)
+	var usageErr error
+	flags.Usage = func() {
+		_, usageErr = fmt.Fprint(errOut, usage)
+	}
+	device := flags.String("d", "", "Serial device path")
+	baud := flags.Int("b", 115200, "Serial baud rate")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return usageErr
+		}
+		return errors.Join(err, usageErr)
+	}
+	if *device == "" {
+		return fmt.Errorf("a device is required (-d)\n\n%s", usage)
+	}
+	if *baud <= 0 {
+		return fmt.Errorf("baud rate must be positive")
 	}
 
-	xb, err := xbee.Open(port)
+	args = flags.Args()
+	if len(args) == 0 {
+		return fmt.Errorf("a command is required\n\n%s", usage)
+	}
+	command := args[0]
+	var wait time.Duration
+	var address uint64
+	switch command {
+	case "scan", "discover":
+		if len(args) > 2 {
+			return fmt.Errorf("%s accepts at most one duration argument", command)
+		}
+		wait = 6 * time.Second
+		if len(args) == 2 {
+			parsed, err := time.ParseDuration(args[1])
+			if err != nil || parsed <= 0 {
+				return fmt.Errorf("invalid %s duration %q: must be a positive Go duration", command, args[1])
+			}
+			wait = parsed
+		}
+	case "info", "recv":
+		if len(args) != 1 {
+			return fmt.Errorf("%s does not accept arguments", command)
+		}
+	case "send":
+		if len(args) != 3 {
+			return fmt.Errorf("send requires SERIAL_HEX and DATA\n\n%s", usage)
+		}
+		serial := strings.TrimPrefix(strings.TrimPrefix(args[1], "0x"), "0X")
+		parsed, err := strconv.ParseUint(serial, 16, 64)
+		if err != nil {
+			return fmt.Errorf("invalid serial address %q: %w", args[1], err)
+		}
+		address = parsed
+	default:
+		return fmt.Errorf("unknown command %q\n\n%s", command, usage)
+	}
+
+	port, err := xbee.OpenPort(*device, *baud)
 	if err != nil {
-		log.Fatal(err)
+		return fmt.Errorf("open serial device: %w", err)
+	}
+	radio, err := xbee.Open(port)
+	if err != nil {
+		if closeErr := port.Close(); closeErr != nil {
+			return errors.Join(fmt.Errorf("open XBee: %w", err), fmt.Errorf("close serial device after open failure: %w", closeErr))
+		}
+		return fmt.Errorf("open XBee: %w", err)
 	}
 	defer func() {
-		if err := xb.Close(); err != nil {
-			log.Printf("Error closing XBee device: %s", err)
+		if err := radio.Close(); err != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("close XBee device: %w", err))
 		}
 	}()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
 
-	go func() {
-		ch := xb.EventChan()
-		for ev := range ch {
-			fmt.Printf("%+v\n", ev)
-			if rx, ok := ev.(*xbee.ReceivePacket); ok {
-				fmt.Printf("RX: %x\n", rx.Data)
-			}
-		}
-	}()
+	if command == "recv" {
+		go printEvents(radio.EventChan(), out)
+		<-ctx.Done()
+		return nil
+	}
 
-	cmd := flag.Arg(0)
-	switch cmd {
+	switch command {
 	case "scan":
-		waitTime := time.Second * 6
-		if s := flag.Arg(1); s != "" {
-			waitTime, err = time.ParseDuration(s)
-			if err != nil {
-				log.Fatal("Failed to parse duration")
-			}
+		devices, err := radio.ActiveScan(ctx, wait)
+		if err != nil {
+			return fmt.Errorf("active scan: %w", err)
 		}
-		fmt.Println("Devices:")
-		if devices, err := xb.ActiveScan(waitTime); err != nil {
-			log.Fatal(err)
-		} else {
-			for _, d := range devices {
-				fmt.Printf("\t%+v\n", d)
+		if _, err := fmt.Fprintln(out, "Devices:"); err != nil {
+			return err
+		}
+		for _, device := range devices {
+			if _, err := fmt.Fprintf(out, "\t%+v\n", device); err != nil {
+				return err
 			}
 		}
 	case "discover":
-		waitTime := time.Second * 6
-		if s := flag.Arg(1); s != "" {
-			waitTime, err = time.ParseDuration(s)
-			if err != nil {
-				log.Fatal("Failed to parse duration")
-			}
+		nodes, err := radio.NodeDiscover(ctx, wait)
+		if err != nil {
+			return fmt.Errorf("node discovery: %w", err)
 		}
-		fmt.Println("Nodes:")
-		if nodes, err := xb.NodeDiscover(waitTime); err != nil {
-			log.Fatal(err)
-		} else {
-			for _, n := range nodes {
-				fmt.Printf("\t%v\n", n)
+		if _, err := fmt.Fprintln(out, "Nodes:"); err != nil {
+			return err
+		}
+		for _, node := range nodes {
+			if _, err := fmt.Fprintf(out, "\t%v\n", node); err != nil {
+				return err
 			}
 		}
 	case "info":
-		if escaped, err := xb.APIEnabled(); err != nil {
-			log.Fatal(err)
-		} else {
-			fmt.Printf("Escaped: %t\n", escaped)
-		}
-		if serial, err := xb.SerialNumber(); err != nil {
-			log.Fatal(err)
-		} else {
-			fmt.Printf("Serial number: %016x\n", serial)
-		}
-		if ni, err := xb.NodeIdentifier(); err != nil {
-			log.Fatal(err)
-		} else {
-			fmt.Printf("Node identifier: %s\n", ni)
-		}
-		if v, err := xb.DeviceTypeIdentifier(); err != nil {
-			log.Fatal(err)
-		} else {
-			fmt.Printf("Device Type: %04x\n", v)
-		}
-		if v, err := xb.FirmwareVersion(); err != nil {
-			log.Fatal(err)
-		} else {
-			fmt.Printf("Firmware version: %04x\n", v)
-		}
-		if v, err := xb.HardwareVersion(); err != nil {
-			log.Fatal(err)
-		} else {
-			fmt.Printf("Hardware version: %04x\n", v)
-		}
-		if v, err := xb.AssociationIndication(); err != nil {
-			log.Fatal(err)
-		} else {
-			fmt.Printf("Association indication: %d\n", v)
-		}
-		if v, err := xb.ExtendedPANID(); err != nil {
-			log.Fatal(err)
-		} else {
-			fmt.Printf("Extended PAN ID: %016x\n", v)
-		}
-		if v, err := xb.OperatingExtendedPANID(); err != nil {
-			log.Fatal(err)
-		} else {
-			fmt.Printf("Operating extended PAN ID: %016x\n", v)
-		}
-		if v, err := xb.EncryptionEnabled(); err != nil {
-			log.Fatal(err)
-		} else {
-			fmt.Printf("Encryption enabled: %t\n", v)
-		}
-		if v, err := xb.EncryptionOptions(); err != nil {
-			log.Fatal(err)
-		} else {
-			fmt.Printf("Encryption options: %s\n", v)
-		}
-		if v, err := xb.MaximumRFPayloadBytes(); err != nil {
-			log.Fatal(err)
-		} else {
-			fmt.Printf("Maximum RF payload bytes: %d\n", v)
-		}
-		if v, err := xb.NodeDiscoveryTimeout(); err != nil {
-			log.Fatal(err)
-		} else {
-			fmt.Printf("Node discovery timeout: %s\n", v)
-		}
-		if v, err := xb.NodeDiscoveryOptions(); err != nil {
-			log.Fatal(err)
-		} else {
-			fmt.Printf("Node discovery options: %s\n", v)
+		if err := printInfo(ctx, radio, out); err != nil {
+			return err
 		}
 	case "send":
-		if flag.NArg() < 3 {
-			fmt.Fprintf(os.Stderr, "Need params: [nodeserial] [data]\n")
-			os.Exit(1)
-		}
-		nodeID, err := strconv.ParseUint(flag.Arg(1), 16, 64)
+		status, err := radio.Transmit(ctx, address, xbee.Address16Unknown, 0, 0, []byte(args[2]))
 		if err != nil {
-			log.Fatal(err)
+			return fmt.Errorf("transmit: %w", err)
 		}
-		data := flag.Arg(2)
-		if err := xb.Transmit(nodeID, xbee.Address16Unknown, 0, 0, []byte(data)); err != nil {
-			log.Println(err)
+		if _, err := fmt.Fprintf(out, "Delivery status: %s\n", status.DeliveryStatus); err != nil {
+			return err
 		}
-		time.Sleep(time.Second * 2)
-	case "recv":
-		// The receive loop always receives so nothing to do.
-		c := make(chan os.Signal, 1)
-		signal.Notify(c, os.Interrupt)
-		<-c
 	}
+	return nil
+}
+
+func printEvents(events <-chan xbee.Event, out io.Writer) {
+	for event := range events {
+		if _, err := fmt.Fprintf(out, "%+v\n", event); err != nil {
+			return
+		}
+		if packet, ok := event.(*xbee.ReceivePacket); ok {
+			if _, err := fmt.Fprintf(out, "RX: %x\n", packet.Data); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func writeInfo(out io.Writer, format string, value any) error {
+	_, err := fmt.Fprintf(out, format, value)
+	return err
+}
+
+func printInfo(ctx context.Context, radio *xbee.XBee, out io.Writer) error {
+	escaped, err := radio.APIEnabled(ctx)
+	if err != nil {
+		return fmt.Errorf("read API mode: %w", err)
+	}
+	if err := writeInfo(out, "Escaped: %t\n", escaped); err != nil {
+		return err
+	}
+
+	serial, err := radio.SerialNumber(ctx)
+	if err != nil {
+		return fmt.Errorf("read serial number: %w", err)
+	}
+	if err := writeInfo(out, "Serial number: %016x\n", serial); err != nil {
+		return err
+	}
+
+	nodeID, err := radio.NodeIdentifier(ctx)
+	if err != nil {
+		return fmt.Errorf("read node identifier: %w", err)
+	}
+	if err := writeInfo(out, "Node identifier: %s\n", nodeID); err != nil {
+		return err
+	}
+
+	deviceType, err := radio.DeviceTypeIdentifier(ctx)
+	if err != nil {
+		return fmt.Errorf("read device type: %w", err)
+	}
+	if err := writeInfo(out, "Device Type: %04x\n", deviceType); err != nil {
+		return err
+	}
+
+	firmware, err := radio.FirmwareVersion(ctx)
+	if err != nil {
+		return fmt.Errorf("read firmware version: %w", err)
+	}
+	if err := writeInfo(out, "Firmware version: %04x\n", firmware); err != nil {
+		return err
+	}
+
+	hardware, err := radio.HardwareVersion(ctx)
+	if err != nil {
+		return fmt.Errorf("read hardware version: %w", err)
+	}
+	if err := writeInfo(out, "Hardware version: %04x\n", hardware); err != nil {
+		return err
+	}
+
+	association, err := radio.AssociationIndication(ctx)
+	if err != nil {
+		return fmt.Errorf("read association indication: %w", err)
+	}
+	if err := writeInfo(out, "Association indication: %d\n", association); err != nil {
+		return err
+	}
+
+	extendedPAN, err := radio.ExtendedPANID(ctx)
+	if err != nil {
+		return fmt.Errorf("read extended PAN ID: %w", err)
+	}
+	if err := writeInfo(out, "Extended PAN ID: %016x\n", extendedPAN); err != nil {
+		return err
+	}
+
+	operatingPAN, err := radio.OperatingExtendedPANID(ctx)
+	if err != nil {
+		return fmt.Errorf("read operating extended PAN ID: %w", err)
+	}
+	if err := writeInfo(out, "Operating extended PAN ID: %016x\n", operatingPAN); err != nil {
+		return err
+	}
+
+	encryption, err := radio.EncryptionEnabled(ctx)
+	if err != nil {
+		return fmt.Errorf("read encryption setting: %w", err)
+	}
+	if err := writeInfo(out, "Encryption enabled: %t\n", encryption); err != nil {
+		return err
+	}
+
+	options, err := radio.EncryptionOptions(ctx)
+	if err != nil {
+		return fmt.Errorf("read encryption options: %w", err)
+	}
+	if err := writeInfo(out, "Encryption options: %s\n", options); err != nil {
+		return err
+	}
+
+	maxPayload, err := radio.MaximumRFPayloadBytes(ctx)
+	if err != nil {
+		return fmt.Errorf("read maximum RF payload: %w", err)
+	}
+	if err := writeInfo(out, "Maximum RF payload bytes: %d\n", maxPayload); err != nil {
+		return err
+	}
+
+	discoveryTimeout, err := radio.NodeDiscoveryTimeout(ctx)
+	if err != nil {
+		return fmt.Errorf("read node discovery timeout: %w", err)
+	}
+	if err := writeInfo(out, "Node discovery timeout: %s\n", discoveryTimeout); err != nil {
+		return err
+	}
+
+	discoveryOptions, err := radio.NodeDiscoveryOptions(ctx)
+	if err != nil {
+		return fmt.Errorf("read node discovery options: %w", err)
+	}
+	if err := writeInfo(out, "Node discovery options: %s\n", discoveryOptions); err != nil {
+		return err
+	}
+	return nil
 }

@@ -1,8 +1,8 @@
 module samuelks.com/xbee
 
-go 1.27.4
+go 1.26.0
 
-require samuelks.com/serial v0.0.0-20261204215120-ea930f07e134
+require samuelks.com/serial v0.0.0-20261206163359-100498bcec01
 
 require (
 	github.com/ebitengine/purego v0.11.3 // indirect

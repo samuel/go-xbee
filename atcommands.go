@@ -1,6 +1,9 @@
 package xbee
 
-import "fmt"
+import (
+	"context"
+	"fmt"
+)
 
 type ATCommand [2]byte
 
@@ -333,7 +336,7 @@ var standardDataRates = []int{1200, 2400, 4800, 9600, 19200, 38400, 57600, 11520
 
 type Commander struct {
 	d interface {
-		atCommand(ATCommand, []byte) ([]byte, error)
+		atCommand(context.Context, ATCommand, []byte) ([]byte, error)
 	}
 }
 type remoteDevice struct {
@@ -341,12 +344,18 @@ type remoteDevice struct {
 	remoteAddr16 uint16
 	opts         TransmitOption
 	d            interface {
-		remoteATCommand(remoteAddr uint64, remoteAddr16 uint16, opts TransmitOption, cmd ATCommand, val []byte) ([]byte, error)
+		remoteATCommand(context.Context, uint64, uint16, TransmitOption, ATCommand, []byte) ([]byte, error)
 	}
 }
 
-func (rd *remoteDevice) atCommand(cmd ATCommand, val []byte) ([]byte, error) {
-	return rd.d.remoteATCommand(rd.remoteAddr, rd.remoteAddr16, rd.opts, cmd, val)
+func (rd *remoteDevice) atCommand(ctx context.Context, cmd ATCommand, val []byte) ([]byte, error) {
+	return rd.d.remoteATCommand(ctx, rd.remoteAddr, rd.remoteAddr16, rd.opts, cmd, val)
+}
+
+// AT sends an AT command and allows the caller to cancel or deadline the
+// wait. Cancellation does not retract a command already written to the device.
+func (c *Commander) AT(ctx context.Context, cmd ATCommand, val []byte) ([]byte, error) {
+	return c.d.atCommand(ctx, cmd, val)
 }
 
 // FirmwareVersion returns the versin of the XBee firmware.
@@ -355,8 +364,8 @@ func (rd *remoteDevice) atCommand(cmd ATCommand, val []byte) ([]byte, error) {
 // from the main release. “B” is a variant designator (0=coordinator AT,
 // 1=coordinated API, 2=router AT, 3=router API, 8=end device AT,
 // 9=end device API).
-func (c *Commander) FirmwareVersion() (uint16, error) {
-	b, err := c.d.atCommand(atFirmwareVersion, nil)
+func (c *Commander) FirmwareVersion(ctx context.Context) (uint16, error) {
+	b, err := c.d.atCommand(ctx, atFirmwareVersion, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -366,26 +375,24 @@ func (c *Commander) FirmwareVersion() (uint16, error) {
 	return (uint16(b[0]) << 8) | uint16(b[1]), nil
 }
 
-func (c *Commander) EndDeviceAssociation() (byte, error) {
-	b, err := c.d.atCommand(atEndDeviceAssociation, nil)
+func (c *Commander) EndDeviceAssociation(ctx context.Context) (byte, error) {
+	b, err := c.d.atCommand(ctx, atEndDeviceAssociation, nil)
 	if err != nil {
 		return 0, err
 	}
 	if err := requireResponseLength("EndDeviceAssociation", b, 1); err != nil {
 		return 0, err
 	}
-	fmt.Printf("%v\n", b)
 	return b[0], nil
 }
 
-func (c *Commander) CoordinatorAssociation() (byte, error) {
-	b, err := c.d.atCommand(atCoordinatorAssociation, nil)
+func (c *Commander) CoordinatorAssociation(ctx context.Context) (byte, error) {
+	b, err := c.d.atCommand(ctx, atCoordinatorAssociation, nil)
 	if err != nil {
 		return 0, err
 	}
 	if err := requireResponseLength("CoordinatorAssociation", b, 1); err != nil {
 		return 0, err
 	}
-	fmt.Printf("%v\n", b)
 	return b[0], nil
 }

@@ -29,6 +29,7 @@ the port. `Close` closes the port and stops the reader.
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 
@@ -56,31 +57,36 @@ func main() {
 			switch event := event.(type) {
 			case *xbee.ReceivePacket:
 				fmt.Printf("received %x from %016x\n", event.Data, event.SourceAddress)
-			case *xbee.TransmitStatus:
-				fmt.Printf("transmit status: %s\n", event.DeliveryStatus)
 			default:
 				fmt.Printf("XBee event: %#v\n", event)
 			}
 		}
 	}()
 
-	if err := radio.Transmit(
+	status, err := radio.Transmit(
+		context.Background(),
 		xbee.AddressBroadcast,
 		xbee.Address16Unknown,
 		0,
 		0,
 		[]byte("hello"),
-	); err != nil {
+	)
+	if err != nil {
 		log.Fatal(err)
 	}
+	fmt.Printf("Delivery status: %s\n", status.DeliveryStatus)
 }
 ```
 
-`Transmit` returns after the request frame is written. Check the event channel
-for the asynchronous `TransmitStatus` to learn whether the packet was delivered.
-`EventChan` is receive-only and closes after the reader exits. Read events
-promptly: the event channel has a bounded buffer, and events can be dropped if
-it fills.
+`Transmit` waits for delivery status and returns an error if delivery fails.
+Its context cancels the wait but cannot retract a request already sent.
+`Commander.AT` provides cancellation and deadline support for local and remote
+AT commands. All device commands, accessors, and scans accept `context.Context`
+as their first argument.
+
+`EventChan` is receive-only and closes after the reader exits. Its buffer
+defaults to eight events and can be changed with `OpenWithOptions`. When full,
+new unsolicited events are dropped and logged; read events promptly.
 
 ## Command-line utility
 
@@ -106,6 +112,8 @@ go run ./cmd/xbee -d /dev/ttyUSB0 recv
 
 ## Timeouts
 
-Synchronous local and remote AT command calls have no built-in timeout; they
-wait for a response or for the device to close. `NodeDiscover` and `ActiveScan`
-take a duration that controls how long they collect responses.
+Local AT, remote AT, and transmit status waits default to a 10-second timeout.
+Set `OpenOptions.RequestTimeout` with `OpenWithOptions` to change it, or pass
+your own deadline/cancellation context to `AT` or `Transmit`.
+`NodeDiscover` and `ActiveScan` take a duration that controls how long they
+collect responses.

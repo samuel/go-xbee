@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"flag"
 	"fmt"
 	"log"
@@ -52,7 +53,7 @@ func main() {
 		time.Sleep(time.Hour)
 	case "client":
 		for {
-			if err := xb.Transmit(xbee.AddressCoordinator, xbee.Address16Unknown, 0, 0, []byte("ping")); err != nil {
+			if _, err := xb.Transmit(context.Background(), xbee.AddressCoordinator, xbee.Address16Unknown, 0, 0, []byte("ping")); err != nil {
 				log.Println(err)
 			}
 			time.Sleep(time.Second * 5)

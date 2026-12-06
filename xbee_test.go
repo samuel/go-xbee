@@ -2,6 +2,7 @@ package xbee
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -35,9 +36,14 @@ func TestDecodeFrameRejectsTruncatedFrames(t *testing.T) {
 	}
 }
 
-func TestConcurrentTransmitFramesAreComplete(t *testing.T) {
+func TestConcurrentFrameWritesAreComplete(t *testing.T) {
 	port := &capturePort{}
-	xb := &XBee{port: port, done: make(chan struct{}), idMap: make(map[byte]chan Event)}
+	xb := &XBee{
+		port:      port,
+		writeGate: make(chan struct{}, 1),
+		done:      make(chan struct{}),
+		idMap:     make(map[byte]chan Event),
+	}
 
 	const count = 100
 	var wg sync.WaitGroup
@@ -46,7 +52,8 @@ func TestConcurrentTransmitFramesAreComplete(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			errs <- xb.Transmit(uint64(i+1), uint16(i), 0, 0, []byte{byte(i), byte(i >> 8)})
+			payload := []byte{frameZigBeeTransmitRequest, byte(i + 1), byte(i), byte(i >> 8)}
+			errs <- xb.writeFrame(context.Background(), payload)
 		}(i)
 	}
 	wg.Wait()
@@ -86,10 +93,11 @@ func TestConcurrentTransmitFramesAreComplete(t *testing.T) {
 
 func TestWriteFrameReportsShortWrite(t *testing.T) {
 	xb := &XBee{
-		port: &shortWritePort{},
-		done: make(chan struct{}),
+		port:      &shortWritePort{},
+		writeGate: make(chan struct{}, 1),
+		done:      make(chan struct{}),
 	}
-	if err := xb.writeFrame([]byte{frameLocalATCommandRequest, 1}); !errors.Is(err, io.ErrShortWrite) {
+	if err := xb.writeFrame(context.Background(), []byte{frameLocalATCommandRequest, 1}); !errors.Is(err, io.ErrShortWrite) {
 		t.Fatalf("writeFrame() error = %v, want %v", err, io.ErrShortWrite)
 	}
 }
@@ -98,7 +106,7 @@ func TestAggregateRoutingNotificationUsesARCommand(t *testing.T) {
 	xb, requests, cleanup := startTestXBee(t, []byte{0xff})
 	defer cleanup()
 
-	value, err := xb.AggregateRoutingNotification()
+	value, err := xb.AggregateRoutingNotification(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +123,7 @@ func TestSetAggregateRoutingNotificationUsesARCommand(t *testing.T) {
 	xb, requests, cleanup := startTestXBee(t, nil)
 	defer cleanup()
 
-	if err := xb.SetAggregateRoutingNotification(0x2a); err != nil {
+	if err := xb.SetAggregateRoutingNotification(context.Background(), 0x2a); err != nil {
 		t.Fatal(err)
 	}
 	request := <-requests
@@ -131,7 +139,7 @@ func TestAPIEnabledRejectsEmptyResponse(t *testing.T) {
 	xb, _, cleanup := startTestXBee(t, nil)
 	defer cleanup()
 
-	if _, err := xb.APIEnabled(); err == nil {
+	if _, err := xb.APIEnabled(context.Background()); err == nil {
 		t.Fatal("APIEnabled() returned no error for an empty response")
 	}
 }
@@ -141,23 +149,23 @@ func TestTypedAccessorsRejectEmptyResponses(t *testing.T) {
 		name string
 		call func(*XBee) error
 	}{
-		{name: "serial number", call: func(xb *XBee) error { _, err := xb.SerialNumber(); return err }},
-		{name: "device type identifier", call: func(xb *XBee) error { _, err := xb.DeviceTypeIdentifier(); return err }},
-		{name: "firmware version", call: func(xb *XBee) error { _, err := xb.FirmwareVersion(); return err }},
-		{name: "hardware version", call: func(xb *XBee) error { _, err := xb.HardwareVersion(); return err }},
-		{name: "association indication", call: func(xb *XBee) error { _, err := xb.AssociationIndication(); return err }},
-		{name: "interface data rate", call: func(xb *XBee) error { _, err := xb.InterfaceDataRate(); return err }},
-		{name: "aggregate routing notification", call: func(xb *XBee) error { _, err := xb.AggregateRoutingNotification(); return err }},
-		{name: "extended PAN ID", call: func(xb *XBee) error { _, err := xb.ExtendedPANID(); return err }},
-		{name: "operating extended PAN ID", call: func(xb *XBee) error { _, err := xb.OperatingExtendedPANID(); return err }},
-		{name: "maximum RF payload bytes", call: func(xb *XBee) error { _, err := xb.MaximumRFPayloadBytes(); return err }},
-		{name: "encryption enabled", call: func(xb *XBee) error { _, err := xb.EncryptionEnabled(); return err }},
-		{name: "encryption options", call: func(xb *XBee) error { _, err := xb.EncryptionOptions(); return err }},
-		{name: "node discovery timeout", call: func(xb *XBee) error { _, err := xb.NodeDiscoveryTimeout(); return err }},
-		{name: "node discovery options", call: func(xb *XBee) error { _, err := xb.NodeDiscoveryOptions(); return err }},
-		{name: "API enabled", call: func(xb *XBee) error { _, err := xb.APIEnabled(); return err }},
-		{name: "end device association", call: func(xb *XBee) error { _, err := xb.EndDeviceAssociation(); return err }},
-		{name: "coordinator association", call: func(xb *XBee) error { _, err := xb.CoordinatorAssociation(); return err }},
+		{name: "serial number", call: func(xb *XBee) error { _, err := xb.SerialNumber(context.Background()); return err }},
+		{name: "device type identifier", call: func(xb *XBee) error { _, err := xb.DeviceTypeIdentifier(context.Background()); return err }},
+		{name: "firmware version", call: func(xb *XBee) error { _, err := xb.FirmwareVersion(context.Background()); return err }},
+		{name: "hardware version", call: func(xb *XBee) error { _, err := xb.HardwareVersion(context.Background()); return err }},
+		{name: "association indication", call: func(xb *XBee) error { _, err := xb.AssociationIndication(context.Background()); return err }},
+		{name: "interface data rate", call: func(xb *XBee) error { _, err := xb.InterfaceDataRate(context.Background()); return err }},
+		{name: "aggregate routing notification", call: func(xb *XBee) error { _, err := xb.AggregateRoutingNotification(context.Background()); return err }},
+		{name: "extended PAN ID", call: func(xb *XBee) error { _, err := xb.ExtendedPANID(context.Background()); return err }},
+		{name: "operating extended PAN ID", call: func(xb *XBee) error { _, err := xb.OperatingExtendedPANID(context.Background()); return err }},
+		{name: "maximum RF payload bytes", call: func(xb *XBee) error { _, err := xb.MaximumRFPayloadBytes(context.Background()); return err }},
+		{name: "encryption enabled", call: func(xb *XBee) error { _, err := xb.EncryptionEnabled(context.Background()); return err }},
+		{name: "encryption options", call: func(xb *XBee) error { _, err := xb.EncryptionOptions(context.Background()); return err }},
+		{name: "node discovery timeout", call: func(xb *XBee) error { _, err := xb.NodeDiscoveryTimeout(context.Background()); return err }},
+		{name: "node discovery options", call: func(xb *XBee) error { _, err := xb.NodeDiscoveryOptions(context.Background()); return err }},
+		{name: "API enabled", call: func(xb *XBee) error { _, err := xb.APIEnabled(context.Background()); return err }},
+		{name: "end device association", call: func(xb *XBee) error { _, err := xb.EndDeviceAssociation(context.Background()); return err }},
+		{name: "coordinator association", call: func(xb *XBee) error { _, err := xb.CoordinatorAssociation(context.Background()); return err }},
 	}
 
 	for _, tt := range tests {
