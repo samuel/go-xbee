@@ -932,7 +932,8 @@ func (xb *XBee) NodeDiscoveryTimeout(ctx context.Context) (time.Duration, error)
 	if err != nil {
 		return 0, err
 	}
-	if err := requireResponseLength("NodeDiscoveryTimeout", b, 1); err != nil {
+	// Some firmware returns NT as a two-byte value.
+	if err := requireResponseLength("NodeDiscoveryTimeout", b, 1, 2); err != nil {
 		return 0, err
 	}
 	return time.Duration(time.Duration(decodeUint(b)) * 100 * time.Millisecond), nil

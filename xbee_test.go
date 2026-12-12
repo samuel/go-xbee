@@ -181,6 +181,30 @@ func TestTypedAccessorsRejectEmptyResponses(t *testing.T) {
 	}
 }
 
+func TestNodeDiscoveryTimeoutAcceptsOneAndTwoByteResponses(t *testing.T) {
+	tests := []struct {
+		name string
+		data []byte
+		want time.Duration
+	}{
+		{name: "one byte", data: []byte{0x3c}, want: 6 * time.Second},
+		{name: "two bytes", data: []byte{0x00, 0x3c}, want: 6 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			xb, _, cleanup := startTestXBee(t, tt.data)
+			defer cleanup()
+			timeout, err := xb.NodeDiscoveryTimeout(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if timeout != tt.want {
+				t.Fatalf("NodeDiscoveryTimeout() = %v, want %v", timeout, tt.want)
+			}
+		})
+	}
+}
+
 func TestCloseClosesEventChannelAfterReaderStops(t *testing.T) {
 	host, peer := net.Pipe()
 	xb, err := Open(host)
