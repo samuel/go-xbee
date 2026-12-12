@@ -25,6 +25,11 @@ Commands:
   discover [DURATION]
   send SERIAL_HEX DATA
   flash IMAGE
+  get NAME [NAME...]
+  set [-w] NAME VALUE
+  settings
+  export [FILE]
+  import [-w] FILE
   recv
 
 Without -d DEVICE, each serial port is probed for an XBee at the baud rate set
@@ -36,13 +41,13 @@ by -b (default 115200) and the first one that answers is used.
 const probeTimeout = time.Second
 
 func main() {
-	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
+	if err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func run(args []string, out, errOut io.Writer) (runErr error) {
+func run(args []string, in io.Reader, out, errOut io.Writer) (runErr error) {
 	flags := flag.NewFlagSet("xbee", flag.ContinueOnError)
 	flags.SetOutput(errOut)
 	var usageErr error
@@ -85,6 +90,22 @@ func run(args []string, out, errOut io.Writer) (runErr error) {
 		if len(args) != 2 {
 			return fmt.Errorf("flash requires IMAGE\n\n%s", usage)
 		}
+	case "get":
+		if len(args) < 2 {
+			return fmt.Errorf("get requires at least one NAME\n\n%s", usage)
+		}
+	case "set":
+		// Flags and arguments are validated by the set dispatch below.
+	case "settings":
+		if len(args) != 1 {
+			return fmt.Errorf("%s does not accept arguments", command)
+		}
+	case "export":
+		if len(args) > 2 {
+			return fmt.Errorf("export accepts at most one FILE argument")
+		}
+	case "import":
+		// Flags and arguments are validated by the import dispatch below.
 	case "ports", "info", "recv":
 		if len(args) != 1 {
 			return fmt.Errorf("%s does not accept arguments", command)
@@ -114,22 +135,14 @@ func run(args []string, out, errOut io.Writer) (runErr error) {
 		return runFlash(ctx, *device, *baud, args[1], out, errOut)
 	}
 
-	var radio *xbee.XBee
-	if *device == "" {
-		discovered, port, err := discoverRadio(ctx, *baud)
-		if err != nil {
-			return err
-		}
-		radio = discovered
-		if _, err := fmt.Fprintf(errOut, "Discovered XBee on %s\n", portLabel(port)); err != nil {
-			return err
-		}
-	} else {
-		var openErr error
-		radio, openErr = openRadio(*device, *baud)
-		if openErr != nil {
-			return openErr
-		}
+	switch command {
+	case "get", "set", "settings", "export", "import":
+		return runSettingsCommand(ctx, command, *device, *baud, args[1:], in, out, errOut)
+	}
+
+	radio, _, err := resolveRadio(ctx, *device, *baud, errOut)
+	if err != nil {
+		return err
 	}
 	defer func() {
 		if err := radio.Close(); err != nil {
@@ -201,6 +214,42 @@ func openRadio(device string, baud int) (*xbee.XBee, error) {
 		return nil, fmt.Errorf("open XBee: %w", err)
 	}
 	return radio, nil
+}
+
+// resolveRadio opens the radio on the given device, or the discovered one
+// when device is empty. It returns the radio and the serial port path
+// behind it.
+func resolveRadio(ctx context.Context, device string, baud int, errOut io.Writer) (*xbee.XBee, string, error) {
+	if device == "" {
+		discovered, port, err := discoverRadio(ctx, baud)
+		if err != nil {
+			return nil, "", err
+		}
+		if _, err := fmt.Fprintf(errOut, "Discovered XBee on %s\n", portLabel(port)); err != nil {
+			return nil, "", err
+		}
+		return discovered, port.Path, nil
+	}
+	radio, err := openRadio(device, baud)
+	if err != nil {
+		return nil, "", err
+	}
+	return radio, device, nil
+}
+
+// withRadio resolves the device, runs fn with it, and closes it, joining
+// close errors into the result.
+func withRadio(ctx context.Context, device string, baud int, errOut io.Writer, fn func(*xbee.XBee) error) (runErr error) {
+	radio, _, err := resolveRadio(ctx, device, baud, errOut)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := radio.Close(); err != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("close XBee device: %w", err))
+		}
+	}()
+	return fn(radio)
 }
 
 func printEvents(events <-chan xbee.Event, out io.Writer) {

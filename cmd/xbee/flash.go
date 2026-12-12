@@ -86,24 +86,9 @@ func runFlash(ctx context.Context, device string, baud int, imageFile string, ou
 		}
 	}
 
-	var radio *xbee.XBee
-	var path string
-	if device == "" {
-		discovered, port, err := discoverRadio(ctx, baud)
-		if err != nil {
-			return err
-		}
-		radio, path = discovered, port.Path
-		if _, err := fmt.Fprintf(errOut, "Discovered XBee on %s\n", portLabel(port)); err != nil {
-			return err
-		}
-	} else {
-		var openErr error
-		radio, openErr = openRadio(device, baud)
-		if openErr != nil {
-			return openErr
-		}
-		path = device
+	radio, path, err := resolveRadio(ctx, device, baud, errOut)
+	if err != nil {
+		return err
 	}
 
 	// If the application still answers, have it reboot into the bootloader

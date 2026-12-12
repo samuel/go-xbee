@@ -102,6 +102,11 @@ go run ./cmd/xbee -d /dev/ttyUSB0 scan
 go run ./cmd/xbee -d /dev/ttyUSB0 discover 8s
 go run ./cmd/xbee -d /dev/ttyUSB0 send 0013a20040abcdef hello
 go run ./cmd/xbee -d /dev/ttyUSB0 flash firmware.gbl
+go run ./cmd/xbee get NI ID NT
+go run ./cmd/xbee set NI garage-door
+go run ./cmd/xbee settings
+go run ./cmd/xbee export node.json
+go run ./cmd/xbee import node.json
 go run ./cmd/xbee -d /dev/ttyUSB0 recv
 ```
 
@@ -116,7 +121,33 @@ go run ./cmd/xbee -d /dev/ttyUSB0 recv
 - `flash IMAGE` writes a firmware image through the module's serial
   bootloader over XMODEM, without XCTU. The bootloader is entered with the
   `%P` command, or by holding a serial break, which also resets the module.
+- `get NAME [NAME...]` prints setting values; one name prints only the
+  value and several print `NAME: value` lines.
+- `set [-w] NAME VALUE` writes one setting and applies it; `-w` also
+  persists it with `WR`, which spends an NVM write cycle. A VALUE of `-`
+  reads from stdin so encryption keys stay out of shell history. Settings
+  that change the serial link (`AP`, `BD`) or the network (`ID`, `SC`,
+  `EE`, `EO`, `NK`, `KY`, `DH`, `DL`) print warnings, and `AP` values other
+  than `1` require `--force` because they leave the API mode the utility
+  speaks.
+- `settings` lists every known setting with its current value and a short
+  description; write-only and unreadable entries are marked.
+- `export [FILE]` writes every readable and writable setting as JSON, with
+  the module identity in a `meta` block. It prints to stdout when FILE is
+  omitted and overwrites FILE otherwise.
+- `import [-w] FILE` validates the whole file before touching the module,
+  writes each setting, and applies them with a single `AC`; `-w` persists.
+  Settings absent from the file are left alone.
 - `recv` listens for events until interrupted.
+
+Setting names are the AT mnemonics (`NI`, `ID`, `NT`, ...), accepted
+case-insensitively. Values use one text format per kind: strings as-is,
+byte registers as hex (`0x`-prefixed), `uint` registers as decimal raw
+values (`NT` counts 100 ms units), booleans as `true`/`false`, bitfields
+as `Name|Name` or `None`, `BD` as a baud rate or an index, and `AP` as a
+number. Keys never appear in an exported file because `KY`/`NK` are
+write-only: hand-add them to a file, or use `set KY -`, to distribute keyed
+configurations.
 
 Discovery requires the XBee to be in API mode at the selected baud rate. A
 factory-default XBee runs at 9600 baud, so pass `-b 9600` for an unconfigured
