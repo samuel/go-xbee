@@ -12,18 +12,28 @@ import (
 	"strings"
 	"time"
 
+	"samuelks.com/serial"
 	"samuelks.com/xbee"
 )
 
-const usage = `Usage: xbee -d DEVICE [-b BAUD] COMMAND [ARGS]
+const usage = `Usage: xbee [-d DEVICE] [-b BAUD] COMMAND [ARGS]
 
 Commands:
+  ports
   info
   scan [DURATION]
   discover [DURATION]
   send SERIAL_HEX DATA
+  flash IMAGE
   recv
+
+Without -d DEVICE, each serial port is probed for an XBee at the baud rate set
+by -b (default 115200) and the first one that answers is used.
 `
+
+// probeTimeout bounds each port open and AT response wait while probing for
+// an XBee.
+const probeTimeout = time.Second
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
@@ -39,16 +49,13 @@ func run(args []string, out, errOut io.Writer) (runErr error) {
 	flags.Usage = func() {
 		_, usageErr = fmt.Fprint(errOut, usage)
 	}
-	device := flags.String("d", "", "Serial device path")
+	device := flags.String("d", "", "Serial device path; discovered automatically when omitted")
 	baud := flags.Int("b", 115200, "Serial baud rate")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return usageErr
 		}
 		return errors.Join(err, usageErr)
-	}
-	if *device == "" {
-		return fmt.Errorf("a device is required (-d)\n\n%s", usage)
 	}
 	if *baud <= 0 {
 		return fmt.Errorf("baud rate must be positive")
@@ -74,7 +81,11 @@ func run(args []string, out, errOut io.Writer) (runErr error) {
 			}
 			wait = parsed
 		}
-	case "info", "recv":
+	case "flash":
+		if len(args) != 2 {
+			return fmt.Errorf("flash requires IMAGE\n\n%s", usage)
+		}
+	case "ports", "info", "recv":
 		if len(args) != 1 {
 			return fmt.Errorf("%s does not accept arguments", command)
 		}
@@ -92,24 +103,39 @@ func run(args []string, out, errOut io.Writer) (runErr error) {
 		return fmt.Errorf("unknown command %q\n\n%s", command, usage)
 	}
 
-	port, err := xbee.OpenPort(*device, *baud)
-	if err != nil {
-		return fmt.Errorf("open serial device: %w", err)
+	if command == "ports" {
+		return printPorts(out)
 	}
-	radio, err := xbee.Open(port)
-	if err != nil {
-		if closeErr := port.Close(); closeErr != nil {
-			return errors.Join(fmt.Errorf("open XBee: %w", err), fmt.Errorf("close serial device after open failure: %w", closeErr))
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	if command == "flash" {
+		return runFlash(ctx, *device, *baud, args[1], out, errOut)
+	}
+
+	var radio *xbee.XBee
+	if *device == "" {
+		discovered, port, err := discoverRadio(ctx, *baud)
+		if err != nil {
+			return err
 		}
-		return fmt.Errorf("open XBee: %w", err)
+		radio = discovered
+		if _, err := fmt.Fprintf(errOut, "Discovered XBee on %s\n", portLabel(port)); err != nil {
+			return err
+		}
+	} else {
+		var openErr error
+		radio, openErr = openRadio(*device, *baud)
+		if openErr != nil {
+			return openErr
+		}
 	}
 	defer func() {
 		if err := radio.Close(); err != nil {
 			runErr = errors.Join(runErr, fmt.Errorf("close XBee device: %w", err))
 		}
 	}()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
 
 	if command == "recv" {
 		go printEvents(radio.EventChan(), out)
@@ -160,6 +186,23 @@ func run(args []string, out, errOut io.Writer) (runErr error) {
 	return nil
 }
 
+// openRadio opens the serial device and starts reading XBee frames from it.
+// The XBee instance owns the port and closes it when Close is called.
+func openRadio(device string, baud int) (*xbee.XBee, error) {
+	port, err := xbee.OpenPort(device, baud)
+	if err != nil {
+		return nil, fmt.Errorf("open serial device: %w", err)
+	}
+	radio, err := xbee.Open(port)
+	if err != nil {
+		if closeErr := port.Close(); closeErr != nil {
+			return nil, errors.Join(fmt.Errorf("open XBee: %w", err), fmt.Errorf("close serial device after open failure: %w", closeErr))
+		}
+		return nil, fmt.Errorf("open XBee: %w", err)
+	}
+	return radio, nil
+}
+
 func printEvents(events <-chan xbee.Event, out io.Writer) {
 	for event := range events {
 		if _, err := fmt.Fprintf(out, "%+v\n", event); err != nil {
@@ -171,6 +214,83 @@ func printEvents(events <-chan xbee.Event, out io.Writer) {
 			}
 		}
 	}
+}
+
+func printPorts(out io.Writer) error {
+	ports, err := serial.Ports()
+	if err != nil {
+		return fmt.Errorf("list serial ports: %w", err)
+	}
+	if len(ports) == 0 {
+		_, err := fmt.Fprintln(out, "No serial ports found.")
+		return err
+	}
+	for _, port := range ports {
+		if _, err := fmt.Fprintln(out, portLabel(port)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// discoverRadio probes each serial port at the given baud rate and returns
+// the first one that answers a local AT command.
+func discoverRadio(ctx context.Context, baud int) (*xbee.XBee, serial.PortInfo, error) {
+	ports, err := serial.Ports()
+	if err != nil {
+		return nil, serial.PortInfo{}, fmt.Errorf("list serial ports: %w", err)
+	}
+	if len(ports) == 0 {
+		return nil, serial.PortInfo{}, errors.New("no serial ports found; connect an XBee or pass -d DEVICE")
+	}
+	for _, port := range ports {
+		if err := ctx.Err(); err != nil {
+			return nil, serial.PortInfo{}, err
+		}
+		radio, err := probePort(ctx, port.Path, baud)
+		if err != nil {
+			continue
+		}
+		return radio, port, nil
+	}
+	labels := make([]string, len(ports))
+	for i, port := range ports {
+		labels[i] = portLabel(port)
+	}
+	return nil, serial.PortInfo{}, fmt.Errorf(
+		"no XBee found at %d baud on:\n\t%s\nThe XBee must be in API mode and configured for this baud rate; pass -b BAUD or -d DEVICE",
+		baud, strings.Join(labels, "\n\t"))
+}
+
+// probePort opens path at baud and returns its radio when the device answers
+// a local AT command.
+func probePort(ctx context.Context, path string, baud int) (*xbee.XBee, error) {
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	var opts serial.Options
+	port, err := opts.Open(ctx, path, serial.Mode{BaudRate: baud, DataBits: 8})
+	if err != nil {
+		return nil, err
+	}
+	radio, err := xbee.Open(port)
+	if err != nil {
+		// Open rejects only invalid parameters, but do not leak the port.
+		_ = port.Close()
+		return nil, err
+	}
+	if _, err := radio.HardwareVersion(ctx); err != nil {
+		// Not an XBee, or not in API mode; free the port for the next probe.
+		_ = radio.Close()
+		return nil, err
+	}
+	return radio, nil
+}
+
+func portLabel(port serial.PortInfo) string {
+	if port.Description != "" {
+		return fmt.Sprintf("%s (%s)", port.Path, port.Description)
+	}
+	return port.Path
 }
 
 func writeInfo(out io.Writer, format string, value any) error {

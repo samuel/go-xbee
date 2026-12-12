@@ -91,16 +91,21 @@ new unsolicited events are dropped and logged; read events promptly.
 ## Command-line utility
 
 The utility accepts `-d` for the serial device and `-b` for the baud rate
-(default `115200`):
+(default `115200`). Without `-d`, every serial port is probed at that baud
+rate and the first one that answers a local AT command is used, so a single
+attached XBee needs no flags at all:
 
 ```sh
+go run ./cmd/xbee info
 go run ./cmd/xbee -d /dev/ttyUSB0 info
 go run ./cmd/xbee -d /dev/ttyUSB0 scan
 go run ./cmd/xbee -d /dev/ttyUSB0 discover 8s
 go run ./cmd/xbee -d /dev/ttyUSB0 send 0013a20040abcdef hello
+go run ./cmd/xbee -d /dev/ttyUSB0 flash firmware.gbl
 go run ./cmd/xbee -d /dev/ttyUSB0 recv
 ```
 
+- `ports` lists the serial ports on the system.
 - `info` prints common device and network settings.
 - `scan` performs an active scan (six seconds by default; optionally pass a
   Go duration).
@@ -108,7 +113,20 @@ go run ./cmd/xbee -d /dev/ttyUSB0 recv
   a Go duration).
 - `send` transmits the supplied text to the 64-bit address parsed as
   hexadecimal.
+- `flash IMAGE` writes a firmware image through the module's serial
+  bootloader over XMODEM, without XCTU. The bootloader is entered with the
+  `%P` command, or by holding a serial break, which also resets the module.
 - `recv` listens for events until interrupted.
+
+Discovery requires the XBee to be in API mode at the selected baud rate. A
+factory-default XBee runs at 9600 baud, so pass `-b 9600` for an unconfigured
+module.
+
+Firmware images ship in the zips on Digi's support site: `IMAGE` is a `.gbl`
+file for XBee 3 and newer, or an `.ebl` file for S2/S2B/S2C. A failed or
+cancelled transfer leaves the running firmware in place, so it is safe to
+retry. Discovery only finds modules whose application responds; for a module
+that is already in the bootloader, pass `-d DEVICE`.
 
 ## Timeouts
 
