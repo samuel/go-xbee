@@ -114,9 +114,6 @@ var (
 	// CH - Operating Channel
 	// DA - Force Disassociation
 
-	atEndDeviceAssociation   = ATCommand([2]byte{'A', '1'})
-	atCoordinatorAssociation = ATCommand([2]byte{'A', '2'})
-
 	// Extended PAN ID. Set/read the 64-bit extended PAN ID. If set to 0,
 	// the coordinator will select a random extended PAN ID, and the
 	// router / end device will join any extended PAN ID. Changes to ID
@@ -376,26 +373,4 @@ func (dev *Device) FirmwareVersion(ctx context.Context) (uint16, error) {
 		return 0, fmt.Errorf("xbee.FirmwareVersion: expected 2 byte response got %d", len(b))
 	}
 	return (uint16(b[0]) << 8) | uint16(b[1]), nil
-}
-
-func (dev *Device) EndDeviceAssociation(ctx context.Context) (byte, error) {
-	b, err := dev.d.atCommand(ctx, atEndDeviceAssociation, nil)
-	if err != nil {
-		return 0, err
-	}
-	if err := requireResponseLength("EndDeviceAssociation", b, 1); err != nil {
-		return 0, err
-	}
-	return b[0], nil
-}
-
-func (dev *Device) CoordinatorAssociation(ctx context.Context) (byte, error) {
-	b, err := dev.d.atCommand(ctx, atCoordinatorAssociation, nil)
-	if err != nil {
-		return 0, err
-	}
-	if err := requireResponseLength("CoordinatorAssociation", b, 1); err != nil {
-		return 0, err
-	}
-	return b[0], nil
 }

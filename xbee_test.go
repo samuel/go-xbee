@@ -166,8 +166,6 @@ func TestTypedAccessorsRejectEmptyResponses(t *testing.T) {
 		{name: "node discovery timeout", call: func(xb *XBee) error { _, err := xb.NodeDiscoveryTimeout(context.Background()); return err }},
 		{name: "node discovery options", call: func(xb *XBee) error { _, err := xb.NodeDiscoveryOptions(context.Background()); return err }},
 		{name: "API mode", call: func(xb *XBee) error { _, err := xb.APIMode(context.Background()); return err }},
-		{name: "end device association", call: func(xb *XBee) error { _, err := xb.EndDeviceAssociation(context.Background()); return err }},
-		{name: "coordinator association", call: func(xb *XBee) error { _, err := xb.CoordinatorAssociation(context.Background()); return err }},
 	}
 
 	for _, tt := range tests {
