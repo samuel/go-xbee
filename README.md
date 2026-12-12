@@ -10,9 +10,10 @@ devices over an API-mode serial connection.
   mode
 - A serial connection to the device
 
-The device must already be in API mode before opening the connection. `AP=1`
-uses unescaped API frames; `AP=2` (escaped API frames) is not supported yet.
-`APIMode` reports the configured mode.
+The device must already be in API mode: unescaped (`AP=1`) or escaped
+(`AP=2`, selected with `APIMode` in `OpenOptions`). `APIMode` reports the
+configured mode, and the command-line utility detects which framing a module
+uses automatically.
 
 ## Install
 
@@ -124,9 +125,9 @@ go run ./cmd/xbee -d /dev/ttyUSB0 recv
   persists it with `WR`, which spends an NVM write cycle. A VALUE of `-`
   reads from stdin so encryption keys stay out of shell history. Settings
   that change the serial link (`AP`, `BD`) or the network (`ID`, `SC`,
-  `EE`, `EO`, `NK`, `KY`, `DH`, `DL`) print warnings, and `AP` values other
-  than `1` require `--force` because they leave the API mode the utility
-  speaks.
+  `EE`, `EO`, `NK`, `KY`, `DH`, `DL`) print warnings, and setting `AP`
+  away from `1` requires `--force` because it drops the current connection
+  at `AC` — a module already in `AP=2` is detected automatically.
 - `settings` lists every known setting with its current value and a short
   description; write-only and unreadable entries are marked.
 - `export [FILE]` writes every readable and writable setting as JSON, with
@@ -146,9 +147,9 @@ number. Keys never appear in an exported file because `KY`/`NK` are
 write-only: hand-add them to a file, or use `set KY -`, to distribute keyed
 configurations.
 
-Discovery requires the XBee to be in API mode at the selected baud rate. A
-factory-default XBee runs at 9600 baud, so pass `-b 9600` for an unconfigured
-module.
+Discovery requires the XBee to be in API mode (unescaped `AP=1` or escaped
+`AP=2`) at the selected baud rate. A factory-default XBee runs at 9600 baud,
+so pass `-b 9600` for an unconfigured module.
 
 Firmware images ship in the zips on Digi's support site: `IMAGE` is a `.gbl`
 file for XBee 3 and newer, or an `.ebl` file for S2/S2B/S2C. A failed or

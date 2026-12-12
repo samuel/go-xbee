@@ -1,10 +1,12 @@
 package xbee
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"slices"
@@ -1048,6 +1050,105 @@ func TestTransmitTimeoutScalesForExtendedTimeout(t *testing.T) {
 	if got := xb.transmitTimeout(TOExtendedTxTimeout); got != 70*time.Second {
 		t.Fatalf("transmitTimeout(TOExtendedTxTimeout) = %v, want 70s", got)
 	}
+}
+
+func TestEscapeFrame(t *testing.T) {
+	frame := []byte{frameDelimiter, 0x00, 0x11, 0x42, 0x7d, 0x13, 0x7e, 0x33}
+	got := escapeFrame(frame)
+	want := []byte{frameDelimiter, 0x00, frameEscapeMarker, 0x31, 0x42, frameEscapeMarker, 0x5d, frameEscapeMarker, 0x33, frameEscapeMarker, 0x5e, 0x33}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("escapeFrame(%x) = %x, want %x", frame, got, want)
+	}
+}
+
+// TestEscapedFrameEveryPositionRoundTrip places each escapable byte in the
+// length, the payload, and the checksum, then verifies the escaped wire form
+// unescapes back to the raw frame.
+func TestEscapedFrameEveryPositionRoundTrip(t *testing.T) {
+	for _, b := range []byte{frameDelimiter, frameEscapeMarker, frameXON, frameXOFF} {
+		t.Run(fmt.Sprintf("0x%02x", b), func(t *testing.T) {
+			// The payload length puts b in the low length byte; b leads the
+			// payload; the second byte makes the checksum land on b.
+			payload := make([]byte, int(b))
+			payload[0] = b
+			payload[1] = 0xff - 2*b
+			frame := append([]byte{frameDelimiter, 0x00, b}, payload...)
+			frame = append(frame, b)
+
+			wire := escapeFrame(frame)
+			got := make([]byte, len(frame)-1)
+			fr := &frameReader{rd: bufio.NewReader(bytes.NewReader(wire[1:])), escaped: true}
+			if err := fr.ReadFull(got); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, frame[1:]) {
+				t.Fatalf("round trip = %x, want %x", got, frame[1:])
+			}
+		})
+	}
+}
+
+func TestEscapedReadLoopDeliversFrames(t *testing.T) {
+	// Frame ID 0 routes the response to the unsolicited event channel.
+	raw := encodeAPIPacket([]byte{frameLocalATCommandResponse, 0, 'V', 'R', byte(CSOK), 0x42})
+	xb, err := OpenWithOptions(newScriptedPort(escapeFrame(raw)), OpenOptions{APIMode: APIEscaped})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := xb.Close(); err != nil {
+			t.Errorf("Close() error = %v", err)
+		}
+	}()
+
+	select {
+	case ev := <-xb.Events():
+		res, ok := ev.(*ATCommandResponse)
+		if !ok || res.ATCommand != (ATCommand{'V', 'R'}) || len(res.Data) != 1 || res.Data[0] != 0x42 {
+			t.Fatalf("event = %#v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("escaped frame was not delivered")
+	}
+}
+
+func TestEscapedWriteFrameEscapes(t *testing.T) {
+	port := &capturePort{}
+	xb := &XBee{
+		port:      port,
+		writeGate: make(chan struct{}, 1),
+		done:      make(chan struct{}),
+		escaped:   true,
+	}
+	payload := []byte{frameLocalATCommandRequest, 1, frameXON, frameXOFF, frameDelimiter, frameEscapeMarker, 0x42}
+	if err := xb.writeFrame(context.Background(), payload); err != nil {
+		t.Fatal(err)
+	}
+	frames := port.frames()
+	if len(frames) != 1 {
+		t.Fatalf("wrote %d frames, want 1", len(frames))
+	}
+	want := escapeFrame(encodeAPIPacket(payload))
+	if !bytes.Equal(frames[0], want) {
+		t.Fatalf("wire = %x, want %x", frames[0], want)
+	}
+}
+
+func FuzzEscapeFrameRoundTrip(f *testing.F) {
+	f.Add([]byte{0x7e, 0x11, 0x13, 0x7d, 0x42})
+	f.Add([]byte{0x00, 0x00})
+	f.Add([]byte{0x7d})
+	f.Fuzz(func(t *testing.T, content []byte) {
+		wire := escapeFrame(append([]byte{frameDelimiter}, content...))
+		got := make([]byte, len(content))
+		fr := &frameReader{rd: bufio.NewReader(bytes.NewReader(wire[1:])), escaped: true}
+		if err := fr.ReadFull(got); err != nil {
+			t.Fatalf("ReadFull: %v", err)
+		}
+		if !bytes.Equal(got, content) {
+			t.Fatalf("round trip = %x, want %x", got, content)
+		}
+	})
 }
 
 func TestSetDestinationAddressReportsPartialFailure(t *testing.T) {

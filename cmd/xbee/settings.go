@@ -112,7 +112,7 @@ var settings = []*setting{
 	{name: "BD", cmd: xbee.ATCommand{'B', 'D'}, kind: kindBaud, readable: true, writable: true, effect: effectConnection,
 		desc: "serial baud rate"},
 	{name: "AP", cmd: xbee.ATCommand{'A', 'P'}, kind: kindEnum, readable: true, writable: true, effect: effectConnection, max: 255,
-		desc: "API mode; 1 = unescaped API"},
+		desc: "API mode; 1 = unescaped, 2 = escaped"},
 	{name: "DH", cmd: xbee.ATCommand{'D', 'H'}, kind: kindHex, readable: true, writable: true, effect: effectNetwork,
 		desc: "destination address high"},
 	{name: "DL", cmd: xbee.ATCommand{'D', 'L'}, kind: kindHex, readable: true, writable: true, effect: effectNetwork,
@@ -286,16 +286,20 @@ func validateSetInput(name, text string, force bool) (*setting, any, []byte, err
 	return s, val, s.encodeValue(val), nil
 }
 
-// checkEnumForce rejects enum values that leave the API mode this CLI parses
-// unless force is set.
+// checkEnumForce rejects AP values that drop the current connection unless
+// force is set.
 func checkEnumForce(s *setting, val any, force bool, verb string) error {
 	if s.kind != kindEnum || force {
 		return nil
 	}
-	if v := val.(uint64); v != 1 {
-		return fmt.Errorf("%s %s leaves the API mode this CLI parses; pass --force to %s it", s.name, s.formatValue(val), verb)
+	switch v := val.(uint64); v {
+	case 1:
+		return nil
+	case uint64(xbee.APIEscaped):
+		return fmt.Errorf("%s 2 switches the module to escaped framing at AC and drops this connection; pass --force to %s it (the CLI detects escaped framing on the next run)", s.name, verb)
+	default:
+		return fmt.Errorf("%s %d switches the module out of API mode at AC and drops this connection; pass --force to %s it", s.name, v, verb)
 	}
-	return nil
 }
 
 func findSetting(name string) (*setting, bool) {
@@ -409,7 +413,15 @@ func printSetResult(ctx context.Context, dev atDevice, s *setting, val any, out,
 			_, err := fmt.Fprintf(out, "%s: %s; takes effect at AC, reconnect with -b %s\n", s.name, rate, rate)
 			return err
 		}
-		_, err := fmt.Fprintf(out, "%s: %s; the module now speaks a mode this CLI cannot parse\n", s.name, s.formatValue(val))
+		switch v := val.(uint64); v {
+		case uint64(xbee.APIEscaped):
+			_, err := fmt.Fprintf(out, "%s: 2; takes effect at AC and drops this connection, rerun and the CLI detects escaped framing\n", s.name)
+			return err
+		case uint64(xbee.APIUnescaped):
+			_, err := fmt.Fprintf(out, "%s: 1; takes effect at AC and drops this connection, rerun and the CLI detects unescaped framing\n", s.name)
+			return err
+		}
+		_, err := fmt.Fprintf(out, "%s: %s; takes effect at AC, the module now speaks a mode this CLI cannot detect\n", s.name, s.formatValue(val))
 		return err
 	}
 	readCtx, cancel := context.WithTimeout(ctx, probeTimeout)
@@ -437,7 +449,7 @@ func warnEffect(s *setting, raw []byte, errOut io.Writer) error {
 			_, err := fmt.Fprintf(errOut, "Warning: %s takes effect at AC; reconnect with -b <new rate> to keep talking.\n", s.name)
 			return err
 		}
-		_, err := fmt.Fprintf(errOut, "Warning: %s changes the serial frame mode; this CLI may not be able to talk to the module afterward.\n", s.name)
+		_, err := fmt.Fprintf(errOut, "Warning: %s changes the serial frame mode at AC; this connection drops until the CLI redetects framing.\n", s.name)
 		return err
 	case effectNetwork:
 		if _, err := fmt.Fprintf(errOut, "Warning: changing %s can disassociate or rejoin devices on the network.\n", s.name); err != nil {

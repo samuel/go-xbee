@@ -184,6 +184,9 @@ func TestValidateSetInput(t *testing.T) {
 	if _, _, _, err := validateSetInput("AP", "0", false); err == nil || !strings.Contains(err.Error(), "--force") {
 		t.Fatalf("validateSetInput(AP, 0) error = %v, want --force failure", err)
 	}
+	if _, _, _, err := validateSetInput("AP", "2", false); err == nil || !strings.Contains(err.Error(), "escaped framing") {
+		t.Fatalf("validateSetInput(AP, 2) error = %v, want escaped-framing hint", err)
+	}
 	if _, _, _, err := validateSetInput("AP", "2", true); err != nil {
 		t.Fatalf("validateSetInput(AP, 2, force) error = %v", err)
 	}

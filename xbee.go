@@ -2,8 +2,8 @@
 // serial connection.
 //
 // OpenPort opens the serial port and Open starts reading frames from it.
-// The device must already be configured for unescaped API mode (AP=1);
-// escaped API mode (AP=2) is not supported.
+// The device must already be configured for API mode: unescaped (AP=1) by
+// default, or escaped (AP=2) by passing APIMode in OpenOptions.
 //
 // Digi frame reference:
 // https://www.digi.com/resources/documentation/digidocs/90002002/Containers/cont_frame_descriptions.htm
@@ -29,6 +29,15 @@ import (
 const (
 	frameDelimiter        = 0x7e
 	defaultRequestTimeout = 10 * time.Second
+	// Escaped API mode: 0x7d announces an escaped byte, which follows
+	// XORed with 0x20. Only bytes after the delimiter are escaped; lengths
+	// and checksums count unescaped bytes.
+	frameEscapeMarker = 0x7d
+	frameEscapeXOR    = 0x20
+	// The XON/XOFF flow-control bytes are escaped so they cannot disturb
+	// serial drivers.
+	frameXON  = 0x11
+	frameXOFF = 0x13
 	// frame64BitTransmitRequest = 0x00
 	// frame16BitTransmitRequest = 0x01
 	frameLocalATCommandRequest    = 0x08
@@ -533,6 +542,7 @@ type XBee struct {
 	Device
 	port             io.ReadWriteCloser
 	requestTimeout   time.Duration
+	escaped          bool
 	writeGate        chan struct{}
 	eventCh          chan Event
 	done             chan struct{}
@@ -661,9 +671,9 @@ type OpenOptions struct {
 	// events are dropped. Zero uses the default buffer size; negative values
 	// are invalid.
 	EventBuffer int
-	// APIMode selects the framing the device uses. The zero value and
-	// APIUnescaped use unescaped framing; APIEscaped is not supported yet
-	// and OpenWithOptions rejects it.
+	// APIMode selects the framing used to talk to the device: the zero
+	// value and APIUnescaped read and write unescaped frames, APIEscaped
+	// escapes and unescapes them.
 	APIMode APIMode
 }
 
@@ -680,14 +690,12 @@ func OpenWithOptions(device io.ReadWriteCloser, opts OpenOptions) (*XBee, error)
 	if device == nil || opts.EventBuffer < 0 {
 		return nil, ErrInvalidParameter
 	}
-	if opts.APIMode == APIEscaped {
-		return nil, fmt.Errorf("%w: escaped API mode is not supported yet", ErrInvalidParameter)
-	}
 	if opts.RequestTimeout <= 0 {
 		opts.RequestTimeout = defaultRequestTimeout
 	}
 	xb := &XBee{
 		port:           device,
+		escaped:        opts.APIMode == APIEscaped,
 		writeGate:      make(chan struct{}, 1),
 		eventCh:        make(chan Event, opts.eventBuffer()),
 		done:           make(chan struct{}),
@@ -1582,6 +1590,9 @@ func (xb *XBee) writeFrame(ctx context.Context, payload []byte) error {
 		checksum += v
 	}
 	frame[len(frame)-1] = 0xff - checksum
+	if xb.escaped {
+		frame = escapeFrame(frame)
+	}
 
 	select {
 	case xb.writeGate <- struct{}{}:
@@ -1610,6 +1621,55 @@ func (xb *XBee) writeFrame(ctx context.Context, payload []byte) error {
 	return nil
 }
 
+// escapeFrame escapes every byte after the frame delimiter for escaped API
+// mode: bytes needing escape become 0x7d followed by the byte XOR 0x20.
+func escapeFrame(frame []byte) []byte {
+	out := make([]byte, 0, len(frame))
+	out = append(out, frame[0])
+	for _, b := range frame[1:] {
+		if frameNeedsEscape(b) {
+			out = append(out, frameEscapeMarker, b^frameEscapeXOR)
+			continue
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
+// frameNeedsEscape reports whether b must be escaped in escaped API mode.
+func frameNeedsEscape(b byte) bool {
+	return b == frameDelimiter || b == frameEscapeMarker || b == frameXON || b == frameXOFF
+}
+
+// frameReader reads frame bytes from the device stream, transparently
+// unescaping in escaped API mode.
+type frameReader struct {
+	rd      *bufio.Reader
+	escaped bool
+}
+
+// ReadFull reads exactly len(buf) frame bytes.
+func (r *frameReader) ReadFull(buf []byte) error {
+	if !r.escaped {
+		_, err := io.ReadFull(r.rd, buf)
+		return err
+	}
+	for i := range buf {
+		b, err := r.rd.ReadByte()
+		if err != nil {
+			return err
+		}
+		if b == frameEscapeMarker {
+			if b, err = r.rd.ReadByte(); err != nil {
+				return err
+			}
+			b ^= frameEscapeXOR
+		}
+		buf[i] = b
+	}
+	return nil
+}
+
 func (xb *XBee) readLoop() error {
 	defer func() {
 		xb.doneOnce.Do(func() {
@@ -1619,8 +1679,9 @@ func (xb *XBee) readLoop() error {
 		close(xb.readerDone)
 	}()
 	rd := bufio.NewReader(xb.port)
+	fr := &frameReader{rd: rd, escaped: xb.escaped}
 	for {
-		// Read frame delimiter
+		// The delimiter is never escaped; scan for it raw.
 		if b, err := rd.ReadByte(); err != nil {
 			return err
 		} else if b != frameDelimiter {
@@ -1629,13 +1690,13 @@ func (xb *XBee) readLoop() error {
 		}
 		// Read frame length
 		var header [2]byte
-		if _, err := io.ReadFull(rd, header[:]); err != nil {
+		if err := fr.ReadFull(header[:]); err != nil {
 			return err
 		}
 		frameLen := (int(header[0]) << 8) | int(header[1])
 		// +1 for checksum
 		buf := make([]byte, frameLen+1)
-		if _, err := io.ReadFull(rd, buf); err != nil {
+		if err := fr.ReadFull(buf); err != nil {
 			return err
 		}
 		checksum := byte(0)

@@ -199,14 +199,33 @@ func run(args []string, in io.Reader, out, errOut io.Writer) (runErr error) {
 	return nil
 }
 
-// openRadio opens the serial device and starts reading XBee frames from it.
-// The XBee instance owns the port and closes it when Close is called.
+// openRadio opens the serial device and starts reading XBee frames from it,
+// selecting escaped framing when the module answers in escaped mode. A
+// module that answers in neither framing opens unescaped, preserving the
+// behavior for modules that are busy or in the bootloader. The XBee
+// instance owns the port and closes it when Close is called.
 func openRadio(device string, baud int) (*xbee.XBee, error) {
+	for _, mode := range []xbee.APIMode{xbee.APIUnescaped, xbee.APIEscaped} {
+		radio, err := openRadioMode(device, baud, mode)
+		if err != nil {
+			return nil, err
+		}
+		if answersProbe(radio) {
+			return radio, nil
+		}
+		if err := radio.Close(); err != nil {
+			return nil, fmt.Errorf("close XBee after unanswered probe: %w", err)
+		}
+	}
+	return openRadioMode(device, baud, xbee.APIUnescaped)
+}
+
+func openRadioMode(device string, baud int, mode xbee.APIMode) (*xbee.XBee, error) {
 	port, err := xbee.OpenPort(device, baud)
 	if err != nil {
 		return nil, fmt.Errorf("open serial device: %w", err)
 	}
-	radio, err := xbee.Open(port)
+	radio, err := xbee.OpenWithOptions(port, xbee.OpenOptions{APIMode: mode})
 	if err != nil {
 		if closeErr := port.Close(); closeErr != nil {
 			return nil, errors.Join(fmt.Errorf("open XBee: %w", err), fmt.Errorf("close serial device after open failure: %w", closeErr))
@@ -214,6 +233,22 @@ func openRadio(device string, baud int) (*xbee.XBee, error) {
 		return nil, fmt.Errorf("open XBee: %w", err)
 	}
 	return radio, nil
+}
+
+// probeCommand reads the serial number high register. Every Digi XBee's
+// SH is 0x0013a200, which contains the 0x13 escape byte, so an escaped
+// module's response only parses with escaped framing: the probe tells the
+// framings apart, unlike a framing-neutral register such as HV whose
+// response is identical in both modes.
+var probeCommand = xbee.ATCommand{'S', 'H'}
+
+// answersProbe reports whether the radio answers the probe command within
+// the probe timeout.
+func answersProbe(radio *xbee.XBee) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+	_, err := radio.AT(ctx, probeCommand, nil)
+	return err == nil
 }
 
 // resolveRadio opens the radio on the given device, or the discovered one
@@ -307,13 +342,23 @@ func discoverRadio(ctx context.Context, baud int) (*xbee.XBee, serial.PortInfo, 
 		labels[i] = portLabel(port)
 	}
 	return nil, serial.PortInfo{}, fmt.Errorf(
-		"no XBee found at %d baud on:\n\t%s\nThe XBee must be in API mode and configured for this baud rate; pass -b BAUD or -d DEVICE",
+		"no XBee found at %d baud on:\n\t%s\nThe XBee must be in API mode (unescaped AP=1 or escaped AP=2) at this baud rate; pass -b BAUD or -d DEVICE",
 		baud, strings.Join(labels, "\n\t"))
 }
 
 // probePort opens path at baud and returns its radio when the device answers
-// a local AT command.
+// a local AT command, trying unescaped framing first and then escaped.
 func probePort(ctx context.Context, path string, baud int) (*xbee.XBee, error) {
+	for _, mode := range []xbee.APIMode{xbee.APIUnescaped, xbee.APIEscaped} {
+		radio, err := probePortMode(ctx, path, baud, mode)
+		if err == nil {
+			return radio, nil
+		}
+	}
+	return nil, errors.New("no answer in either API framing")
+}
+
+func probePortMode(ctx context.Context, path string, baud int, mode xbee.APIMode) (*xbee.XBee, error) {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	var opts serial.Options
@@ -321,14 +366,14 @@ func probePort(ctx context.Context, path string, baud int) (*xbee.XBee, error) {
 	if err != nil {
 		return nil, err
 	}
-	radio, err := xbee.Open(port)
+	radio, err := xbee.OpenWithOptions(port, xbee.OpenOptions{APIMode: mode})
 	if err != nil {
 		// Open rejects only invalid parameters, but do not leak the port.
 		_ = port.Close()
 		return nil, err
 	}
-	if _, err := radio.HardwareVersion(ctx); err != nil {
-		// Not an XBee, or not in API mode; free the port for the next probe.
+	if _, err := radio.AT(ctx, probeCommand, nil); err != nil {
+		// Not an XBee in this framing; free the port for the next probe.
 		_ = radio.Close()
 		return nil, err
 	}
