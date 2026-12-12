@@ -1,5 +1,7 @@
 # go-xbee
 
+[![Go Reference](https://pkg.go.dev/badge/samuelks.com/xbee.svg)](https://pkg.go.dev/samuelks.com/xbee)
+
 Go library and command-line utility for communicating with Digi XBee Zigbee
 devices over an API-mode serial connection.
 
