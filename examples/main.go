@@ -38,12 +38,12 @@ func main() {
 	}()
 
 	go func() {
-		ch := xb.EventChan()
+		ch := xb.Events()
 		for ev := range ch {
 			fmt.Printf("%+v\n", ev)
 			if rx, ok := ev.(*xbee.ReceivePacket); ok {
 				if bytes.Equal(rx.Data, []byte("ping")) {
-					if _, err := xb.Transmit(context.Background(), rx.SourceAddress, xbee.Address16Unknown, 0, 0, []byte("pong")); err != nil {
+					if _, err := xb.Transmit(context.Background(), xbee.TransmitRequest{Destination: rx.SourceAddress, Data: []byte("pong")}); err != nil {
 						slog.Warn("pong failed", "err", err)
 					}
 				}
@@ -58,7 +58,7 @@ func main() {
 		time.Sleep(time.Hour)
 	case "client":
 		for {
-			if _, err := xb.Transmit(context.Background(), xbee.AddressCoordinator, xbee.Address16Unknown, 0, 0, []byte("ping")); err != nil {
+			if _, err := xb.Transmit(context.Background(), xbee.TransmitRequest{Destination: xbee.AddressCoordinator, Data: []byte("ping")}); err != nil {
 				slog.Warn("transmit failed", "err", err)
 			}
 			time.Sleep(time.Second * 5)

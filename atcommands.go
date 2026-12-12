@@ -334,7 +334,10 @@ var (
 
 var standardDataRates = []int{1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200}
 
-type Commander struct {
+// Device reads and writes AT registers on a local or remote XBee. Obtain
+// one from an open XBee, which embeds Device, or from RemoteDevice; the
+// zero value is not usable.
+type Device struct {
 	d interface {
 		atCommand(context.Context, ATCommand, []byte) ([]byte, error)
 	}
@@ -342,9 +345,9 @@ type Commander struct {
 type remoteDevice struct {
 	remoteAddr   uint64
 	remoteAddr16 uint16
-	opts         TransmitOption
+	opts         RemoteATOption
 	d            interface {
-		remoteATCommand(context.Context, uint64, uint16, TransmitOption, ATCommand, []byte) ([]byte, error)
+		remoteATCommand(context.Context, uint64, uint16, RemoteATOption, ATCommand, []byte) ([]byte, error)
 	}
 }
 
@@ -354,8 +357,8 @@ func (rd *remoteDevice) atCommand(ctx context.Context, cmd ATCommand, val []byte
 
 // AT sends an AT command and allows the caller to cancel or deadline the
 // wait. Cancellation does not retract a command already written to the device.
-func (c *Commander) AT(ctx context.Context, cmd ATCommand, val []byte) ([]byte, error) {
-	return c.d.atCommand(ctx, cmd, val)
+func (dev *Device) AT(ctx context.Context, cmd ATCommand, val []byte) ([]byte, error) {
+	return dev.d.atCommand(ctx, cmd, val)
 }
 
 // FirmwareVersion returns the version of the XBee firmware.
@@ -364,8 +367,8 @@ func (c *Commander) AT(ctx context.Context, cmd ATCommand, val []byte) ([]byte, 
 // from the main release. “B” is a variant designator (0=coordinator AT,
 // 1=coordinated API, 2=router AT, 3=router API, 8=end device AT,
 // 9=end device API).
-func (c *Commander) FirmwareVersion(ctx context.Context) (uint16, error) {
-	b, err := c.d.atCommand(ctx, atFirmwareVersion, nil)
+func (dev *Device) FirmwareVersion(ctx context.Context) (uint16, error) {
+	b, err := dev.d.atCommand(ctx, atFirmwareVersion, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -375,8 +378,8 @@ func (c *Commander) FirmwareVersion(ctx context.Context) (uint16, error) {
 	return (uint16(b[0]) << 8) | uint16(b[1]), nil
 }
 
-func (c *Commander) EndDeviceAssociation(ctx context.Context) (byte, error) {
-	b, err := c.d.atCommand(ctx, atEndDeviceAssociation, nil)
+func (dev *Device) EndDeviceAssociation(ctx context.Context) (byte, error) {
+	b, err := dev.d.atCommand(ctx, atEndDeviceAssociation, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -386,8 +389,8 @@ func (c *Commander) EndDeviceAssociation(ctx context.Context) (byte, error) {
 	return b[0], nil
 }
 
-func (c *Commander) CoordinatorAssociation(ctx context.Context) (byte, error) {
-	b, err := c.d.atCommand(ctx, atCoordinatorAssociation, nil)
+func (dev *Device) CoordinatorAssociation(ctx context.Context) (byte, error) {
+	b, err := dev.d.atCommand(ctx, atCoordinatorAssociation, nil)
 	if err != nil {
 		return 0, err
 	}

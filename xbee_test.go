@@ -137,12 +137,12 @@ func TestSetAggregateRoutingNotificationUsesARCommand(t *testing.T) {
 	}
 }
 
-func TestAPIEnabledRejectsEmptyResponse(t *testing.T) {
+func TestAPIModeRejectsEmptyResponse(t *testing.T) {
 	xb, _, cleanup := startTestXBee(t, nil)
 	defer cleanup()
 
-	if _, err := xb.APIEnabled(context.Background()); err == nil {
-		t.Fatal("APIEnabled() returned no error for an empty response")
+	if _, err := xb.APIMode(context.Background()); err == nil {
+		t.Fatal("APIMode() returned no error for an empty response")
 	}
 }
 
@@ -165,7 +165,7 @@ func TestTypedAccessorsRejectEmptyResponses(t *testing.T) {
 		{name: "encryption options", call: func(xb *XBee) error { _, err := xb.EncryptionOptions(context.Background()); return err }},
 		{name: "node discovery timeout", call: func(xb *XBee) error { _, err := xb.NodeDiscoveryTimeout(context.Background()); return err }},
 		{name: "node discovery options", call: func(xb *XBee) error { _, err := xb.NodeDiscoveryOptions(context.Background()); return err }},
-		{name: "API enabled", call: func(xb *XBee) error { _, err := xb.APIEnabled(context.Background()); return err }},
+		{name: "API mode", call: func(xb *XBee) error { _, err := xb.APIMode(context.Background()); return err }},
 		{name: "end device association", call: func(xb *XBee) error { _, err := xb.EndDeviceAssociation(context.Background()); return err }},
 		{name: "coordinator association", call: func(xb *XBee) error { _, err := xb.CoordinatorAssociation(context.Background()); return err }},
 	}
@@ -216,7 +216,7 @@ func TestCloseClosesEventChannelAfterReaderStops(t *testing.T) {
 	}
 
 	select {
-	case _, ok := <-xb.EventChan():
+	case _, ok := <-xb.Events():
 		if ok {
 			t.Fatal("event channel is open after Close()")
 		}
@@ -476,7 +476,7 @@ func TestDecodeFrameSupportedTypes(t *testing.T) {
 }
 
 func TestNodeDiscoveryParser(t *testing.T) {
-	data := []byte{0, 0}
+	data := []byte{0x12, 0x34}
 	data = append(data, 0x00, 0x13, 0xa2, 0x00, 0x40, 0xaa, 0xbb, 0xcc)
 	data = append(data, []byte("sensor\x00")...)
 	data = append(data, 0x12, 0x34, byte(Router), 0x01, 0xc1, 0x05, 0x10, 0x1e)
@@ -488,7 +488,8 @@ func TestNodeDiscoveryParser(t *testing.T) {
 	if complete {
 		t.Fatal("data frame reported as completion")
 	}
-	if node.SerialNumber != 0x0013a20040aabbcc || node.NodeID != "sensor" ||
+	if node.NetworkAddress != 0x1234 ||
+		node.SerialNumber != 0x0013a20040aabbcc || node.NodeID != "sensor" ||
 		node.ParentNetworkAddress != 0x1234 || node.DeviceType != Router ||
 		node.Status != 1 || node.ProfileID != 0xc105 || node.ManufacturerID != ManufacturerIDDigi {
 		t.Fatalf("parsed node = %#v", node)
@@ -507,10 +508,13 @@ func TestNodeDiscoveryParser(t *testing.T) {
 }
 
 func TestTransmitOptionString(t *testing.T) {
-	got := (TODisableRetriesAndRouteRepair | TOApplyChanges | TOExtendedTxTimeout).String()
-	want := "DisableRetriesAndRouteRepair|ApplyChanges|TOExtendedTxTimeout"
+	got := (TODisableRetriesAndRouteRepair | TOEnableAPSEncryption | TOExtendedTxTimeout).String()
+	want := "DisableRetriesAndRouteRepair|EnableAPSEncryption|TOExtendedTxTimeout"
 	if got != want {
 		t.Fatalf("TransmitOption.String() = %q, want %q", got, want)
+	}
+	if got := RATApplyChanges.String(); got != "ApplyChanges" {
+		t.Fatalf("RemoteATOption.String() = %q, want ApplyChanges", got)
 	}
 }
 
@@ -530,7 +534,7 @@ func TestSettersRejectInvalidValues(t *testing.T) {
 		{name: "unknown security option", call: func() error { return xb.SetEncryptionOptions(ctx, 4) }},
 		{name: "unknown discovery option", call: func() error { return xb.SetNodeDiscoveryOptions(ctx, 4) }},
 		{name: "unknown transmit option", call: func() error {
-			_, err := xb.Transmit(ctx, 1, Address16Unknown, 0, TransmitOption(0x80), nil)
+			_, err := xb.Transmit(ctx, TransmitRequest{Destination: 1, Options: TransmitOption(0x80)})
 			return err
 		}},
 	}
@@ -587,7 +591,7 @@ func TestFullEventBufferDropsNewUnsolicitedEvents(t *testing.T) {
 		}
 	}
 	select {
-	case event := <-xb.EventChan():
+	case event := <-xb.Events():
 		if event != MSJoinedNetwork {
 			t.Fatalf("first buffered event = %v, want %v", event, MSJoinedNetwork)
 		}
@@ -595,7 +599,7 @@ func TestFullEventBufferDropsNewUnsolicitedEvents(t *testing.T) {
 		t.Fatal("event was not delivered")
 	}
 	select {
-	case event := <-xb.EventChan():
+	case event := <-xb.Events():
 		t.Fatalf("unexpected second event after buffer overflow: %v", event)
 	default:
 	}
@@ -707,7 +711,7 @@ func TestTransmitReturnsDeliveryStatus(t *testing.T) {
 	})
 	defer cleanup()
 
-	status, err := xb.Transmit(context.Background(), 0x0013a20040abcdef, Address16Unknown, 0, 0, []byte("hello"))
+	status, err := xb.Transmit(context.Background(), TransmitRequest{Destination: 0x0013a20040abcdef, Data: []byte("hello")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -726,7 +730,7 @@ func TestTransmitReturnsDeliveryFailure(t *testing.T) {
 	})
 	defer cleanup()
 
-	status, err := xb.Transmit(context.Background(), 1, Address16Unknown, 0, 0, nil)
+	status, err := xb.Transmit(context.Background(), TransmitRequest{Destination: 1})
 	if status == nil || status.DeliveryStatus != DSAddressNotFound || !errors.Is(err, ErrTXFailure) {
 		t.Fatalf("Transmit() = (%#v, %v), want address failure", status, err)
 	}
@@ -739,7 +743,7 @@ func TestTransmitHonorsCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
 	go func() {
-		_, err := xb.Transmit(ctx, 1, Address16Unknown, 0, 0, nil)
+		_, err := xb.Transmit(ctx, TransmitRequest{Destination: 1})
 		result <- err
 	}()
 	request := <-requests
@@ -766,7 +770,7 @@ func TestCanceledRequestDoesNotWriteAfterWaitingForWriter(t *testing.T) {
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
-		_, err := xb.Transmit(ctx, 1, Address16Unknown, 0, 0, nil)
+		_, err := xb.Transmit(ctx, TransmitRequest{Destination: 1})
 		result <- err
 	}()
 	time.Sleep(30 * time.Millisecond)
@@ -784,7 +788,7 @@ func TestTransmitUsesConfiguredRequestTimeout(t *testing.T) {
 	xb, requests, cleanup := startUnresponsiveXBee(t, OpenOptions{RequestTimeout: 20 * time.Millisecond})
 	defer cleanup()
 
-	_, err := xb.Transmit(context.Background(), 1, Address16Unknown, 0, 0, nil)
+	_, err := xb.Transmit(context.Background(), TransmitRequest{Destination: 1})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Transmit() error = %v, want deadline exceeded", err)
 	}
@@ -934,5 +938,158 @@ func TestFrameLengthEncoding(t *testing.T) {
 	packet := encodeAPIPacket(payload)
 	if got := binary.BigEndian.Uint16(packet[1:3]); got != uint16(len(payload)) {
 		t.Fatalf("encoded frame length = %d", got)
+	}
+}
+
+func TestAPIMode(t *testing.T) {
+	xb, _, cleanup := startTestXBee(t, []byte{1})
+	defer cleanup()
+
+	mode, err := xb.APIMode(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode != APIUnescaped || mode.String() != "API" {
+		t.Fatalf("APIMode() = (%v, %q), want APIUnescaped", mode, mode.String())
+	}
+}
+
+func TestAssociationIndicationEnum(t *testing.T) {
+	xb, _, cleanup := startTestXBee(t, []byte{0})
+	defer cleanup()
+
+	ai, err := xb.AssociationIndication(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ai != AISuccessfullyFormedOrJoined || ai.String() != "SuccessfullyFormedOrJoined" {
+		t.Fatalf("AssociationIndication() = (%v, %q)", ai, ai.String())
+	}
+}
+
+func TestRemoteDeviceTypedAccessors(t *testing.T) {
+	xb, requests, cleanup := startRespondingXBee(t, func(request []byte) []byte {
+		return []byte{
+			frameRemoteATCommandResponse, request[1],
+			0, 1, 2, 3, 4, 5, 6, 7, 0x12, 0x34, 'N', 'I', byte(CSOK), 'h', 'i',
+		}
+	})
+	defer cleanup()
+
+	remote := xb.RemoteDevice(0x0013a20040abcdef, 0x1234, 0)
+	nodeID, err := remote.NodeIdentifier(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nodeID != "hi" {
+		t.Fatalf("remote NodeIdentifier() = %q, want hi", nodeID)
+	}
+	request := <-requests
+	if request[0] != frameRemoteATCommandRequest || string(request[13:15]) != "NI" {
+		t.Fatalf("request = %x, want remote AT NI", request)
+	}
+}
+
+func TestATErrorMapsToSentinels(t *testing.T) {
+	ni := ATCommand{'N', 'I'}
+	tests := []struct {
+		status CommandStatus
+		want   error
+	}{
+		{status: CSError, want: ErrResponse},
+		{status: CSInvalidCommand, want: ErrInvalidCommand},
+		{status: CSInvalidParameter, want: ErrInvalidParameter},
+		{status: CSTxFailure, want: ErrTXFailure},
+	}
+	for _, tt := range tests {
+		err := validateCommandStatus(ni, tt.status)
+		var atErr *ATError
+		if !errors.As(err, &atErr) || atErr.Command != ni || atErr.Status != tt.status {
+			t.Fatalf("validateCommandStatus(%v) = %#v, want ATError", tt.status, err)
+		}
+		if !errors.Is(err, tt.want) {
+			t.Fatalf("errors.Is(%v, %v) = false", err, tt.want)
+		}
+		if !strings.Contains(err.Error(), "NI") {
+			t.Fatalf("ATError.Error() = %q, want the command name", err.Error())
+		}
+	}
+}
+
+func TestEventSetIsClosed(t *testing.T) {
+	for _, ev := range []Event{
+		ModemStatus(0), &ATCommandResponse{}, &RemoteATCommandResponse{},
+		&TransmitStatus{}, &ReceivePacket{}, &RouteRecordIndicator{}, UnknownFrame{},
+	} {
+		if ev == nil {
+			t.Fatal("event in the closed set is nil")
+		}
+	}
+}
+
+func TestTransmitRequestDefaultsZeroAddress16ToUnknown(t *testing.T) {
+	xb, requests, cleanup := startRespondingXBee(t, func(request []byte) []byte {
+		return []byte{frameZigBeeExtendedTransmitStatus, request[1], 0, 1, 2, byte(DSSuccess), 0}
+	})
+	defer cleanup()
+
+	if _, err := xb.Transmit(context.Background(), TransmitRequest{Destination: 1, Data: []byte("x")}); err != nil {
+		t.Fatal(err)
+	}
+	request := <-requests
+	if request[10] != 0xff || request[11] != 0xfe {
+		t.Fatalf("16-bit address = %x, want fffe", request[10:12])
+	}
+}
+
+func TestTransmitTimeoutScalesForExtendedTimeout(t *testing.T) {
+	xb := &XBee{requestTimeout: 10 * time.Second}
+	if got := xb.transmitTimeout(0); got != 10*time.Second {
+		t.Fatalf("transmitTimeout(0) = %v, want 10s", got)
+	}
+	if got := xb.transmitTimeout(TOExtendedTxTimeout); got != 70*time.Second {
+		t.Fatalf("transmitTimeout(TOExtendedTxTimeout) = %v, want 70s", got)
+	}
+}
+
+func TestSetDestinationAddressReportsPartialFailure(t *testing.T) {
+	host, peer := net.Pipe()
+	xb, err := Open(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := xb.Close(); err != nil {
+			t.Errorf("Close() error = %v", err)
+		}
+	}()
+	go func() {
+		defer func() {
+			if err := peer.Close(); err != nil {
+				t.Errorf("closing test peer: %v", err)
+			}
+		}()
+		for {
+			request, err := readAPIPacket(peer)
+			if err != nil {
+				return
+			}
+			status := byte(CSOK)
+			if string(request[2:4]) == "DL" {
+				status = byte(CSInvalidParameter)
+			}
+			response := []byte{frameLocalATCommandResponse, request[1], request[2], request[3], status}
+			if _, err := peer.Write(encodeAPIPacket(response)); err != nil {
+				return
+			}
+		}
+	}()
+
+	err = xb.SetDestinationAddress(context.Background(), 0x0013a20040abcdef)
+	if err == nil || !strings.Contains(err.Error(), "DH written, DL failed") {
+		t.Fatalf("SetDestinationAddress() error = %v, want partial-failure report", err)
+	}
+	if !errors.Is(err, ErrInvalidParameter) {
+		t.Fatalf("SetDestinationAddress() error = %v, want ErrInvalidParameter", err)
 	}
 }

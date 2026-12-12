@@ -11,8 +11,8 @@ devices over an API-mode serial connection.
 - A serial connection to the device
 
 The device must already be in API mode before opening the connection. `AP=1`
-uses unescaped API frames; `AP=2` uses escaped API frames. `APIEnabled` reports
-whether escaped mode is enabled.
+uses unescaped API frames; `AP=2` (escaped API frames) is not supported yet.
+`APIMode` reports the configured mode.
 
 ## Install
 
@@ -53,7 +53,7 @@ func main() {
 	}()
 
 	go func() {
-		for event := range radio.EventChan() {
+		for event := range radio.Events() {
 			switch event := event.(type) {
 			case *xbee.ReceivePacket:
 				fmt.Printf("received %x from %016x\n", event.Data, event.SourceAddress)
@@ -63,14 +63,10 @@ func main() {
 		}
 	}()
 
-	status, err := radio.Transmit(
-		context.Background(),
-		xbee.AddressBroadcast,
-		xbee.Address16Unknown,
-		0,
-		0,
-		[]byte("hello"),
-	)
+	status, err := radio.Transmit(context.Background(), xbee.TransmitRequest{
+		Destination: xbee.AddressBroadcast,
+		Data:        []byte("hello"),
+	})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -80,11 +76,12 @@ func main() {
 
 `Transmit` waits for delivery status and returns an error if delivery fails.
 Its context cancels the wait but cannot retract a request already sent.
-`Commander.AT` provides cancellation and deadline support for local and remote
-AT commands. All device commands, accessors, and scans accept `context.Context`
-as their first argument.
+`Device.AT` provides cancellation and deadline support for local and remote
+AT commands; `RemoteDevice` returns a `Device` for a remote module, so the
+same typed accessors work over the mesh. All device commands, accessors, and
+scans accept `context.Context` as their first argument.
 
-`EventChan` is receive-only and closes after the reader exits. Its buffer
+`Events` is receive-only and closes after the reader exits. Its buffer
 defaults to eight events and can be changed with `OpenWithOptions`. When full,
 new unsolicited events are dropped and logged; read events promptly.
 

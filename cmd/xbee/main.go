@@ -151,7 +151,7 @@ func run(args []string, in io.Reader, out, errOut io.Writer) (runErr error) {
 	}()
 
 	if command == "recv" {
-		go printEvents(radio.EventChan(), out)
+		go printEvents(radio.Events(), out)
 		<-ctx.Done()
 		return nil
 	}
@@ -188,7 +188,7 @@ func run(args []string, in io.Reader, out, errOut io.Writer) (runErr error) {
 			return err
 		}
 	case "send":
-		status, err := radio.Transmit(ctx, address, xbee.Address16Unknown, 0, 0, []byte(args[2]))
+		status, err := radio.Transmit(ctx, xbee.TransmitRequest{Destination: address, Data: []byte(args[2])})
 		if err != nil {
 			return fmt.Errorf("transmit: %w", err)
 		}
@@ -348,11 +348,11 @@ func writeInfo(out io.Writer, format string, value any) error {
 }
 
 func printInfo(ctx context.Context, radio *xbee.XBee, out io.Writer) error {
-	escaped, err := radio.APIEnabled(ctx)
+	mode, err := radio.APIMode(ctx)
 	if err != nil {
 		return fmt.Errorf("read API mode: %w", err)
 	}
-	if err := writeInfo(out, "Escaped: %t\n", escaped); err != nil {
+	if err := writeInfo(out, "API mode: %s\n", mode); err != nil {
 		return err
 	}
 
@@ -400,7 +400,7 @@ func printInfo(ctx context.Context, radio *xbee.XBee, out io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("read association indication: %w", err)
 	}
-	if err := writeInfo(out, "Association indication: %d\n", association); err != nil {
+	if err := writeInfo(out, "Association indication: %s\n", association); err != nil {
 		return err
 	}
 
