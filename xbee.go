@@ -1,3 +1,12 @@
+// Package xbee communicates with Digi XBee Zigbee modules over an API-mode
+// serial connection.
+//
+// OpenPort opens the serial port and Open starts reading frames from it.
+// The device must already be configured for unescaped API mode (AP=1);
+// escaped API mode (AP=2) is not supported.
+//
+// Digi frame reference:
+// https://www.digi.com/resources/documentation/digidocs/90002002/Containers/cont_frame_descriptions.htm
 package xbee
 
 import (
@@ -16,7 +25,6 @@ import (
 )
 
 // https://www.digi.com/resources/documentation/digidocs/PDFs/90002273.pdf
-// https://www.digi.com/resources/documentation/Digidocs/90002002/Containers/cont_frame_descriptions.htm?TocPath=Frame%20descriptions|_____0
 
 const (
 	frameDelimiter        = 0x7e
@@ -431,6 +439,14 @@ type RemoteATCommandResponse struct {
 
 type UnknownFrame []byte
 
+// frameListener pairs a request's response channel with a done channel
+// closed when the request finishes, so the read loop never blocks on a
+// consumer that is gone.
+type frameListener struct {
+	ch   chan Event
+	done chan struct{}
+}
+
 type XBee struct {
 	Commander
 	port             io.ReadWriteCloser
@@ -446,7 +462,7 @@ type XBee struct {
 	closeErr         error
 	mu               sync.Mutex
 	frameID          byte
-	idMap            map[byte]chan Event
+	idMap            map[byte]*frameListener
 }
 
 type Event any
@@ -533,7 +549,7 @@ func OpenWithOptions(device io.ReadWriteCloser, opts OpenOptions) (*XBee, error)
 		closeRequested: make(chan struct{}),
 		readerDone:     make(chan struct{}),
 		requestTimeout: opts.RequestTimeout,
-		idMap:          make(map[byte]chan Event),
+		idMap:          make(map[byte]*frameListener),
 	}
 	go func() {
 		err := xb.readLoop()
@@ -556,6 +572,9 @@ func (opts OpenOptions) eventBuffer() int {
 	return opts.EventBuffer
 }
 
+// Close stops the read loop and closes the underlying port. It requires
+// the port's Close to unblock a pending Read, which samuelks.com/serial
+// guarantees.
 func (xb *XBee) Close() error {
 	xb.closeRequestOnce.Do(func() {
 		close(xb.closeRequested)
@@ -583,7 +602,7 @@ func (xb *XBee) atCommand(ctx context.Context, cmd ATCommand, val []byte) ([]byt
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	frameID, ch, err := xb.registerListener()
+	frameID, l, err := xb.registerListener()
 	if err != nil {
 		return nil, err
 	}
@@ -596,7 +615,7 @@ func (xb *XBee) atCommand(ctx context.Context, cmd ATCommand, val []byte) ([]byt
 	if err := xb.writeFrame(ctx, frame); err != nil {
 		return nil, err
 	}
-	ev, err := xb.waitForEvent(ctx, ch)
+	ev, err := xb.waitForEvent(ctx, l.ch)
 	if err != nil {
 		return nil, err
 	}
@@ -622,7 +641,7 @@ func (xb *XBee) remoteATCommand(ctx context.Context, remoteAddr uint64, remoteAd
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	frameID, ch, err := xb.registerListener()
+	frameID, l, err := xb.registerListener()
 	if err != nil {
 		return nil, err
 	}
@@ -640,7 +659,7 @@ func (xb *XBee) remoteATCommand(ctx context.Context, remoteAddr uint64, remoteAd
 	if err := xb.writeFrame(ctx, frame); err != nil {
 		return nil, err
 	}
-	ev, err := xb.waitForEvent(ctx, ch)
+	ev, err := xb.waitForEvent(ctx, l.ch)
 	if err != nil {
 		return nil, err
 	}
@@ -979,7 +998,7 @@ func (xb *XBee) NodeDiscover(ctx context.Context, wait time.Duration) ([]*Node, 
 	if wait < 0 {
 		return nil, fmt.Errorf("%w: node discovery wait must not be negative", ErrInvalidParameter)
 	}
-	frameID, ch, err := xb.registerListener()
+	frameID, l, err := xb.registerListener()
 	if err != nil {
 		return nil, err
 	}
@@ -999,11 +1018,11 @@ func (xb *XBee) NodeDiscover(ctx context.Context, wait time.Duration) ([]*Node, 
 			return nodes, ctx.Err()
 		case <-xb.done:
 			select {
-			case ev = <-ch:
+			case ev = <-l.ch:
 			default:
 				return nodes, ErrClosed
 			}
-		case ev = <-ch:
+		case ev = <-l.ch:
 		}
 		res, ok := ev.(*ATCommandResponse)
 		if !ok {
@@ -1058,7 +1077,7 @@ func (xb *XBee) ActiveScan(ctx context.Context, wait time.Duration) ([]*ActiveSc
 	if wait < 0 {
 		return nil, fmt.Errorf("%w: active scan wait must not be negative", ErrInvalidParameter)
 	}
-	frameID, ch, err := xb.registerListener()
+	frameID, l, err := xb.registerListener()
 	if err != nil {
 		return nil, err
 	}
@@ -1078,11 +1097,11 @@ func (xb *XBee) ActiveScan(ctx context.Context, wait time.Duration) ([]*ActiveSc
 			return devices, ctx.Err()
 		case <-xb.done:
 			select {
-			case ev = <-ch:
+			case ev = <-l.ch:
 			default:
 				return devices, ErrClosed
 			}
-		case ev = <-ch:
+		case ev = <-l.ch:
 		}
 		res, ok := ev.(*ATCommandResponse)
 		if !ok {
@@ -1114,28 +1133,19 @@ func validateATResponse(cmd ATCommand, res *ATCommandResponse) error {
 	if res.ATCommand != cmd {
 		return fmt.Errorf("xbee: expected AT command response cmd %02x%02x got %02x%02x", cmd[0], cmd[1], res.ATCommand[0], res.ATCommand[1])
 	}
-	switch res.CommandStatus {
-	case CSOK: // OK
-	case CSError:
-		return ErrResponse
-	case CSInvalidCommand:
-		return ErrInvalidCommand(string(cmd[:]))
-	case CSInvalidParameter:
-		return ErrInvalidParameter
-	case CSTxFailure:
-		return ErrTXFailure
-	default:
-		return fmt.Errorf("xbee: unknown error %d", res.CommandStatus)
-	}
-	return nil
+	return validateCommandStatus(cmd, res.CommandStatus)
 }
 
 func validateRemoteATResponse(cmd ATCommand, res *RemoteATCommandResponse) error {
 	if res.ATCommand != cmd {
 		return fmt.Errorf("xbee: expected AT command response cmd %02x%02x got %02x%02x", cmd[0], cmd[1], res.ATCommand[0], res.ATCommand[1])
 	}
-	switch res.CommandStatus {
-	case CSOK: // OK
+	return validateCommandStatus(cmd, res.CommandStatus)
+}
+
+func validateCommandStatus(cmd ATCommand, status CommandStatus) error {
+	switch status {
+	case CSOK:
 	case CSError:
 		return ErrResponse
 	case CSInvalidCommand:
@@ -1145,7 +1155,7 @@ func validateRemoteATResponse(cmd ATCommand, res *RemoteATCommandResponse) error
 	case CSTxFailure:
 		return ErrTXFailure
 	default:
-		return fmt.Errorf("xbee: unknown error %d", res.CommandStatus)
+		return fmt.Errorf("xbee: unknown error %d", status)
 	}
 	return nil
 }
@@ -1171,7 +1181,7 @@ func (xb *XBee) Transmit(ctx context.Context, dest uint64, net uint16, broadcast
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	frameID, ch, err := xb.registerListener()
+	frameID, l, err := xb.registerListener()
 	if err != nil {
 		return nil, err
 	}
@@ -1189,7 +1199,7 @@ func (xb *XBee) Transmit(ctx context.Context, dest uint64, net uint16, broadcast
 	if err := xb.writeFrame(ctx, frame); err != nil {
 		return nil, err
 	}
-	ev, err := xb.waitForEvent(ctx, ch)
+	ev, err := xb.waitForEvent(ctx, l.ch)
 	if err != nil {
 		return nil, err
 	}
@@ -1203,7 +1213,7 @@ func (xb *XBee) Transmit(ctx context.Context, dest uint64, net uint16, broadcast
 	return status, nil
 }
 
-func (xb *XBee) registerListener() (byte, chan Event, error) {
+func (xb *XBee) registerListener() (byte, *frameListener, error) {
 	xb.mu.Lock()
 	defer xb.mu.Unlock()
 	for range 255 {
@@ -1214,9 +1224,9 @@ func (xb *XBee) registerListener() (byte, chan Event, error) {
 		if _, exists := xb.idMap[xb.frameID]; exists {
 			continue
 		}
-		ch := make(chan Event, 1)
-		xb.idMap[xb.frameID] = ch
-		return xb.frameID, ch, nil
+		l := &frameListener{ch: make(chan Event, 1), done: make(chan struct{})}
+		xb.idMap[xb.frameID] = l
+		return xb.frameID, l, nil
 	}
 	return 0, nil, errors.New("xbee: all frame IDs are in use")
 }
@@ -1224,7 +1234,10 @@ func (xb *XBee) registerListener() (byte, chan Event, error) {
 func (xb *XBee) unregisterListener(frameID byte) {
 	xb.mu.Lock()
 	defer xb.mu.Unlock()
-	delete(xb.idMap, frameID)
+	if l, ok := xb.idMap[frameID]; ok {
+		delete(xb.idMap, frameID)
+		close(l.done)
+	}
 }
 
 func (xb *XBee) waitForEvent(ctx context.Context, ch <-chan Event) (Event, error) {
@@ -1335,20 +1348,21 @@ func (xb *XBee) readLoop() error {
 				slog.Warn("dropping malformed XBee frame", "frame_length", frameLen, "err", err)
 				continue
 			}
-			var ch chan Event
+			var l *frameListener
 			if frameID != 0 {
 				xb.mu.Lock()
-				ch = xb.idMap[frameID]
+				l = xb.idMap[frameID]
 				xb.mu.Unlock()
 			}
-			if ch != nil {
+			if l != nil {
+				// Request consumers drain their channel or unregister, so
+				// block until the response is delivered instead of dropping it.
 				select {
-				case ch <- ev:
+				case l.ch <- ev:
+				case <-l.done:
+					slog.Debug("dropping late XBee response after its request finished", "frame_id", frameID)
 				case <-xb.done:
 					return nil
-				default:
-					slog.Warn("dropping XBee response because its request queue is full",
-						"frame_id", frameID, "event_type", fmt.Sprintf("%T", ev))
 				}
 			} else {
 				select {

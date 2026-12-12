@@ -44,7 +44,7 @@ func TestConcurrentFrameWritesAreComplete(t *testing.T) {
 		port:      port,
 		writeGate: make(chan struct{}, 1),
 		done:      make(chan struct{}),
-		idMap:     make(map[byte]chan Event),
+		idMap:     make(map[byte]*frameListener),
 	}
 
 	const count = 100
@@ -228,6 +228,41 @@ func TestCloseClosesEventChannelAfterReaderStops(t *testing.T) {
 	}
 }
 
+// TestCloseUnblocksReaderBlockedOnResponseDelivery verifies that closing the
+// radio releases a read loop blocked delivering a response no one consumes.
+func TestCloseUnblocksReaderBlockedOnResponseDelivery(t *testing.T) {
+	// Two responses for one frame ID: the first fills the listener's
+	// buffered channel, the second blocks the read loop in its send.
+	data := encodeAPIPacket([]byte{frameLocalATCommandResponse, 1, 'V', 'R', byte(CSOK)})
+	data = append(data, encodeAPIPacket([]byte{frameLocalATCommandResponse, 1, 'V', 'R', byte(CSOK)})...)
+	xb := &XBee{
+		port:           newScriptedPort(data),
+		writeGate:      make(chan struct{}, 1),
+		eventCh:        make(chan Event, 8),
+		done:           make(chan struct{}),
+		closeRequested: make(chan struct{}),
+		readerDone:     make(chan struct{}),
+		idMap:          make(map[byte]*frameListener),
+	}
+	if _, _, err := xb.registerListener(); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_ = xb.readLoop()
+	}()
+	time.Sleep(100 * time.Millisecond)
+	closed := make(chan error, 1)
+	go func() { closed <- xb.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() hung while the read loop was blocked delivering a response")
+	}
+}
+
 func startTestXBee(t *testing.T, responseData []byte) (*XBee, <-chan []byte, func()) {
 	t.Helper()
 	host, peer := net.Pipe()
@@ -333,6 +368,39 @@ func (shortWritePort) Write(b []byte) (int, error) {
 }
 
 func (shortWritePort) Close() error {
+	return nil
+}
+
+// scriptedPort serves scripted read data and then blocks until closed.
+type scriptedPort struct {
+	mu     sync.Mutex
+	data   []byte
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newScriptedPort(data []byte) *scriptedPort {
+	return &scriptedPort{data: data, closed: make(chan struct{})}
+}
+
+func (p *scriptedPort) Read(b []byte) (int, error) {
+	p.mu.Lock()
+	n := copy(b, p.data)
+	p.data = p.data[n:]
+	p.mu.Unlock()
+	if n > 0 {
+		return n, nil
+	}
+	<-p.closed
+	return 0, io.EOF
+}
+
+func (p *scriptedPort) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (p *scriptedPort) Close() error {
+	p.once.Do(func() { close(p.closed) })
 	return nil
 }
 
@@ -691,7 +759,7 @@ func TestCanceledRequestDoesNotWriteAfterWaitingForWriter(t *testing.T) {
 		writeGate:      make(chan struct{}, 1),
 		done:           make(chan struct{}),
 		requestTimeout: time.Second,
-		idMap:          make(map[byte]chan Event),
+		idMap:          make(map[byte]*frameListener),
 	}
 	xb.writeGate <- struct{}{}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)

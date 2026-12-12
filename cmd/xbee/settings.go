@@ -374,15 +374,25 @@ func applySet(ctx context.Context, dev atDevice, s *setting, val any, raw []byte
 	if _, err := dev.AT(ctx, s.cmd, raw); err != nil {
 		return fmt.Errorf("set %s: %w", s.name, err)
 	}
+	var persistErr error
 	if write {
 		if _, err := dev.AT(ctx, atWrite, nil); err != nil {
-			return fmt.Errorf("persist %s with WR: %w", s.name, err)
+			persistErr = err
+			if _, werr := fmt.Fprintf(errOut, "Warning: could not persist %s with WR: %v\n", s.name, err); werr != nil {
+				return werr
+			}
 		}
 	}
 	if _, err := dev.AT(ctx, atApplyChanges, nil); err != nil {
 		return fmt.Errorf("apply changes: %w; %s is staged on the module and takes effect at the next AC or reset, so set it back and apply to clear it", err, s.name)
 	}
-	return printSetResult(ctx, dev, s, val, out, errOut)
+	if err := printSetResult(ctx, dev, s, val, out, errOut); err != nil {
+		return err
+	}
+	if persistErr != nil {
+		return fmt.Errorf("%s applied but not persisted: WR failed: %w", s.name, persistErr)
+	}
+	return nil
 }
 
 // printSetResult reports a completed set: the read-back value, the written
@@ -533,7 +543,7 @@ func applySettings(ctx context.Context, dev atDevice, applies []settingApply, me
 	var applyErrs []error
 	if write {
 		if _, err := dev.AT(ctx, atWrite, nil); err != nil {
-			applyErrs = append(applyErrs, fmt.Errorf("persist with WR: %w", err))
+			applyErrs = append(applyErrs, fmt.Errorf("applied but not persisted: WR failed: %w", err))
 		}
 	}
 	if _, err := dev.AT(ctx, atApplyChanges, nil); err != nil {

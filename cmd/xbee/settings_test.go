@@ -376,6 +376,32 @@ func TestApplySetACFailureReportsStagedValue(t *testing.T) {
 	}
 }
 
+func TestApplySetWRFailureStillApplies(t *testing.T) {
+	ni, val, raw, err := validateSetInput("NI", "test-node", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeAT{
+		responses: map[xbee.ATCommand][]byte{ni.cmd: []byte("test-node")},
+		fail:      map[xbee.ATCommand]error{atWrite: errors.New("nvm busy")},
+	}
+	var out, errOut bytes.Buffer
+	err = applySet(context.Background(), fake, ni, val, raw, true, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "applied but not persisted") {
+		t.Fatalf("applySet() error = %v, want not-persisted report", err)
+	}
+	want := []xbee.ATCommand{ni.cmd, atWrite, atApplyChanges, ni.cmd}
+	if !slices.Equal(fake.callCmds(), want) {
+		t.Fatalf("calls = %v, want %v", fake.callCmds(), want)
+	}
+	if !strings.Contains(out.String(), "NI: test-node") {
+		t.Fatalf("output = %q", out.String())
+	}
+	if !strings.Contains(errOut.String(), "Warning: could not persist") {
+		t.Fatalf("warnings = %q", errOut.String())
+	}
+}
+
 func TestApplySettingsWritesAllThenAppliesOnce(t *testing.T) {
 	ni, niVal, niRaw, err := validateSetInput("NI", "n1", false)
 	if err != nil {

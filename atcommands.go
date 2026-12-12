@@ -358,7 +358,7 @@ func (c *Commander) AT(ctx context.Context, cmd ATCommand, val []byte) ([]byte, 
 	return c.d.atCommand(ctx, cmd, val)
 }
 
-// FirmwareVersion returns the versin of the XBee firmware.
+// FirmwareVersion returns the version of the XBee firmware.
 // The firmware version returns 4 hexadecimal values (2 bytes) “ABCD”.
 // Digits ABC are the main release number and D is the revision number
 // from the main release. “B” is a variant designator (0=coordinator AT,

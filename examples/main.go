@@ -43,7 +43,9 @@ func main() {
 			fmt.Printf("%+v\n", ev)
 			if rx, ok := ev.(*xbee.ReceivePacket); ok {
 				if bytes.Equal(rx.Data, []byte("ping")) {
-					// TODO
+					if _, err := xb.Transmit(context.Background(), rx.SourceAddress, xbee.Address16Unknown, 0, 0, []byte("pong")); err != nil {
+						slog.Warn("pong failed", "err", err)
+					}
 				}
 			}
 		}
