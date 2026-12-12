@@ -87,6 +87,8 @@ var settings = []*setting{
 		desc: "node identifier"},
 	{name: "ID", cmd: xbee.ATCommand{'I', 'D'}, kind: kindHex, readable: true, writable: true, effect: effectNetwork,
 		desc: "extended PAN ID"},
+	{name: "ZS", cmd: xbee.ATCommand{'Z', 'S'}, kind: kindUint, readable: true, writable: true, effect: effectNetwork, max: 2,
+		desc: "Zigbee stack profile; 0 = Digi, 1 = Zigbee 2006, 2 = Zigbee PRO"},
 	{name: "SC", cmd: xbee.ATCommand{'S', 'C'}, kind: kindHex, readable: true, writable: true, effect: effectNetwork,
 		desc: "scan channels bitfield"},
 	{name: "SD", cmd: xbee.ATCommand{'S', 'D'}, kind: kindUint, readable: true, writable: true, max: 7,
