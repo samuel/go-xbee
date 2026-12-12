@@ -7,13 +7,8 @@ devices over an API-mode serial connection.
 
 - Go 1.26 or later
 - An XBee device running compatible Zigbee firmware and configured for API
-  mode
+  mode (unescaped `AP=1` or escaped `AP=2`)
 - A serial connection to the device
-
-The device must already be in API mode: unescaped (`AP=1`) or escaped
-(`AP=2`, selected with `APIMode` in `OpenOptions`). `APIMode` reports the
-configured mode, and the command-line utility detects which framing a module
-uses automatically.
 
 ## Install
 
@@ -75,16 +70,50 @@ func main() {
 }
 ```
 
+### Local and remote devices
+
+`XBee` owns the connection: opening and closing, unsolicited events, data
+transmission, node discovery, and active scans. It embeds `Device`, the
+typed register API, so accessors like `radio.SerialNumber(ctx)` and
+`radio.SetEncryptionEnabled(ctx, true)` work directly.
+
+`RemoteDevice` returns a `Device` for a module elsewhere in the mesh, with
+the same typed accessors running over remote AT commands:
+
+```go
+remote := radio.RemoteDevice(0x0013a20040abcdef, xbee.Address16Unknown, 0)
+nodeID, err := remote.NodeIdentifier(ctx)
+err = remote.SetNodeIdentifier(ctx, "sensor-3")
+```
+
+All device commands, accessors, and scans accept `context.Context` as
+their first argument. `AT` sends any raw AT command on either device;
+`WriteConfig` (WR), `ApplyChanges` (AC), `RestoreDefaults` (RE), and
+`SoftwareReset` (FR) round out the register API. `SoftwareReset` answers OK
+and then resets about two seconds later, announced as a `ModemStatus`
+hardware-reset event on the open connection.
+
 `Transmit` waits for delivery status and returns an error if delivery fails.
 Its context cancels the wait but cannot retract a request already sent.
-`Device.AT` provides cancellation and deadline support for local and remote
-AT commands; `RemoteDevice` returns a `Device` for a remote module, so the
-same typed accessors work over the mesh. All device commands, accessors, and
-scans accept `context.Context` as their first argument.
+AT failures return `*ATError`, carrying the command and its status;
+`errors.Is` maps it onto `ErrResponse`, `ErrInvalidCommand`,
+`ErrInvalidParameter`, and `ErrTXFailure`.
+
+### Framing and events
+
+The device must already be in API mode: unescaped (`AP=1`) or escaped
+(`AP=2`), selected with `APIMode` in `OpenOptions`. Escaped frames are
+escaped and unescaped after the frame delimiter, with lengths and
+checksums counting unescaped bytes. `APIMode` reports the configured mode,
+and the command-line utility detects which framing a module uses
+automatically.
 
 `Events` is receive-only and closes after the reader exits. Its buffer
-defaults to eight events and can be changed with `OpenWithOptions`. When full,
-new unsolicited events are dropped and logged; read events promptly.
+defaults to eight events and can be changed with `OpenWithOptions`. When
+full, new unsolicited events are dropped and logged; read events promptly.
+The event set is closed: `ModemStatus`, `*ATCommandResponse`,
+`*RemoteATCommandResponse`, `*TransmitStatus`, `*ReceivePacket`,
+`*RouteRecordIndicator`, and `UnknownFrame`.
 
 ## Command-line utility
 
@@ -147,6 +176,12 @@ number. Keys never appear in an exported file because `KY`/`NK` are
 write-only: hand-add them to a file, or use `set KY -`, to distribute keyed
 configurations.
 
+The settings commands run through the CLI's own registry — a table of AT
+commands with text formats, bounds, and effect warnings — rather than the
+library's typed accessors, which emit the same wire bytes for the same
+registers. The split is deliberate: the library is a typed Go API, and the
+CLI is a text and JSON codec.
+
 Discovery requires the XBee to be in API mode (unescaped `AP=1` or escaped
 `AP=2`) at the selected baud rate. A factory-default XBee runs at 9600 baud,
 so pass `-b 9600` for an unconfigured module.
@@ -159,8 +194,9 @@ that is already in the bootloader, pass `-d DEVICE`.
 
 ## Timeouts
 
-Local AT, remote AT, and transmit status waits default to a 10-second timeout.
-Set `OpenOptions.RequestTimeout` with `OpenWithOptions` to change it, or pass
-your own deadline/cancellation context to `AT` or `Transmit`.
-`NodeDiscover` and `ActiveScan` take a duration that controls how long they
-collect responses.
+`OpenOptions.RequestTimeout` (10 seconds by default) bounds local AT,
+remote AT, and transmit status waits as a ceiling on top of the caller's
+context deadline. A `TransmitRequest` with `TOExtendedTxTimeout` scales the
+transmit wait sevenfold to cover the module's extended retry window for
+sleepy end devices. `NodeDiscover` and `ActiveScan` take a duration that
+controls how long they collect responses.
